@@ -46,6 +46,7 @@ class VisualInstance3D : public Node3D {
 	bool sorting_use_aabb_center = true;
 
 protected:
+	virtual bool _is_rendering_visible() const { return true; }
 	void _update_visibility();
 
 	void set_instance_use_identity_transform(bool p_enable);

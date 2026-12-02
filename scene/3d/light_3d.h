@@ -83,7 +83,7 @@ private:
 	real_t distance_fade_length = 10.0;
 	RSE::LightType type = RSE::LIGHT_DIRECTIONAL;
 	bool editor_only = false;
-	void _update_visibility();
+	bool has_light_output = true;
 	BakeMode bake_mode = BAKE_DYNAMIC;
 	Ref<Texture2D> projector;
 	Color correlated_color = Color(1.0, 1.0, 1.0);
@@ -99,6 +99,9 @@ protected:
 	static void _bind_methods();
 	void _notification(int p_what);
 	void _validate_property(PropertyInfo &p_property) const;
+	virtual bool _compute_has_light_output() const;
+	void _update_light_output();
+	virtual bool _is_rendering_visible() const override;
 
 	Light3D(RSE::LightType p_type);
 
@@ -188,6 +191,7 @@ private:
 protected:
 	static void _bind_methods();
 	void _validate_property(PropertyInfo &p_property) const;
+	virtual bool _compute_has_light_output() const override;
 
 public:
 	void set_shadow_mode(ShadowMode p_mode);

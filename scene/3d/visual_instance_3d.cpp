@@ -62,7 +62,7 @@ void VisualInstance3D::_update_visibility() {
 		}
 	}
 
-	RS::get_singleton()->instance_set_visible(instance, visible);
+	RS::get_singleton()->instance_set_visible(instance, visible && _is_rendering_visible());
 }
 
 void VisualInstance3D::set_instance_use_identity_transform(bool p_enable) {

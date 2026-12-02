@@ -43,6 +43,10 @@ void Light3D::set_param(Param p_param, real_t p_value) {
 
 	RS::get_singleton()->light_set_param(light, RSE::LightParam(p_param), p_value);
 
+	if (p_param == PARAM_ENERGY || p_param == PARAM_INTENSITY) {
+		_update_light_output();
+	}
+
 	if (p_param == PARAM_SPOT_ANGLE || p_param == PARAM_RANGE) {
 		update_gizmos();
 
@@ -133,6 +137,7 @@ void Light3D::set_color(const Color &p_color) {
 	} else {
 		RS::get_singleton()->light_set_color(light, color);
 	}
+	_update_light_output();
 	// The gizmo color depends on the light color, so update it.
 	update_gizmos();
 }
@@ -298,9 +303,28 @@ float Light3D::get_temperature() const {
 	return temperature;
 }
 
-void Light3D::_update_visibility() {
-	if (!is_inside_tree()) {
+bool Light3D::_compute_has_light_output() const {
+	if (!(param[PARAM_ENERGY] > 0.0f)) {
+		return false;
+	}
+	if (GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/use_physical_light_units") && !(param[PARAM_INTENSITY] > 0.0f)) {
+		return false;
+	}
+	return color.r > 0.0f || color.g > 0.0f || color.b > 0.0f;
+}
+
+void Light3D::_update_light_output() {
+	bool new_has_output = _compute_has_light_output();
+	if (new_has_output == has_light_output) {
 		return;
+	}
+	has_light_output = new_has_output;
+	_update_visibility();
+}
+
+bool Light3D::_is_rendering_visible() const {
+	if (!has_light_output) {
+		return false;
 	}
 
 	bool editor_ok = true;
@@ -319,7 +343,7 @@ void Light3D::_update_visibility() {
 	}
 #endif
 
-	RS::get_singleton()->instance_set_visible(get_instance(), is_visible_in_tree() && editor_ok);
+	return editor_ok;
 }
 
 void Light3D::_notification(int p_what) {
@@ -327,7 +351,6 @@ void Light3D::_notification(int p_what) {
 		case NOTIFICATION_TRANSFORM_CHANGED: {
 			update_configuration_warnings();
 		} break;
-		case NOTIFICATION_VISIBILITY_CHANGED:
 		case NOTIFICATION_ENTER_TREE: {
 			_update_visibility();
 		} break;
@@ -571,9 +594,17 @@ bool DirectionalLight3D::is_blend_splits_enabled() const {
 	return blend_splits;
 }
 
+bool DirectionalLight3D::_compute_has_light_output() const {
+	if (sky_mode != SKY_MODE_LIGHT_ONLY) {
+		return true;
+	}
+	return Light3D::_compute_has_light_output();
+}
+
 void DirectionalLight3D::set_sky_mode(SkyMode p_mode) {
 	sky_mode = p_mode;
 	RS::get_singleton()->light_directional_set_sky_mode(light, RSE::LightDirectionalSkyMode(p_mode));
+	_update_light_output();
 }
 
 DirectionalLight3D::SkyMode DirectionalLight3D::get_sky_mode() const {
