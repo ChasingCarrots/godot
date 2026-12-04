@@ -2259,6 +2259,10 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("pso_apply_global_key", "path"), &RenderingServer::pso_apply_global_key);
 	ClassDB::bind_method(D_METHOD("pso_shaders_ready"), &RenderingServer::pso_shaders_ready);
 	ClassDB::bind_method(D_METHOD("pso_material_shader_hash", "material"), &RenderingServer::pso_material_shader_hash);
+	ClassDB::bind_method(D_METHOD("pso_get_live_stats"), &RenderingServer::pso_get_live_stats);
+	ClassDB::bind_method(D_METHOD("pso_get_shader_summaries"), &RenderingServer::pso_get_shader_summaries);
+	ClassDB::bind_method(D_METHOD("pso_get_shader_pipelines", "shader_hash"), &RenderingServer::pso_get_shader_pipelines);
+	ClassDB::bind_method(D_METHOD("pso_get_recent_misses", "since_seq"), &RenderingServer::pso_get_recent_misses, DEFVAL(0));
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
 	BIND_CONSTANT(RSE::CANVAS_ITEM_Z_MIN);

@@ -1022,6 +1022,10 @@ public:
 	virtual void pso_apply_global_key(const String &p_path) = 0;
 	virtual bool pso_shaders_ready() = 0;
 	virtual int64_t pso_material_shader_hash(const RID &p_material) = 0;
+	virtual Dictionary pso_get_live_stats() = 0;
+	virtual Array pso_get_shader_summaries() = 0;
+	virtual Array pso_get_shader_pipelines(int64_t p_shader_hash) = 0;
+	virtual Array pso_get_recent_misses(int64_t p_since_seq = 0) = 0;
 	virtual Vector<RenderingServerTypes::FrameProfileArea> get_frame_profile() = 0;
 	virtual uint64_t get_frame_profile_frame() = 0;
 

@@ -34,6 +34,7 @@
 #include "core/os/os.h"
 #include "core/profiling/loading_trace.h"
 #include "servers/rendering/renderer_rd/pipeline_compilation_scheduler.h"
+#include "servers/rendering/renderer_rd/pso_introspection.h"
 #include "servers/rendering/renderer_rd/pso_record.h"
 #include "core/profiling/profiling.h"
 #include "servers/display/display_server.h"
@@ -372,6 +373,22 @@ Dictionary RenderingServerDefault::pso_record_save(const String &p_path) {
 
 int64_t RenderingServerDefault::pso_material_shader_hash(const RID &p_material) {
 	return int64_t(PSORecord::material_shader_hash(p_material));
+}
+
+Dictionary RenderingServerDefault::pso_get_live_stats() {
+	return PSOIntrospection::get_live_stats();
+}
+
+Array RenderingServerDefault::pso_get_shader_summaries() {
+	return PSOIntrospection::get_shader_summaries();
+}
+
+Array RenderingServerDefault::pso_get_shader_pipelines(int64_t p_shader_hash) {
+	return PSOIntrospection::get_shader_pipelines(uint64_t(p_shader_hash));
+}
+
+Array RenderingServerDefault::pso_get_recent_misses(int64_t p_since_seq) {
+	return PSOIntrospection::get_recent_misses(p_since_seq > 0 ? uint64_t(p_since_seq) : 0);
 }
 
 void RenderingServerDefault::pso_apply_global_key(const String &p_path) {

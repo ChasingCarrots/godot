@@ -1212,6 +1212,10 @@ public:
 	virtual void pso_apply_global_key(const String &p_path) override;
 	virtual bool pso_shaders_ready() override;
 	virtual int64_t pso_material_shader_hash(const RID &p_material) override;
+	virtual Dictionary pso_get_live_stats() override;
+	virtual Array pso_get_shader_summaries() override;
+	virtual Array pso_get_shader_pipelines(int64_t p_shader_hash) override;
+	virtual Array pso_get_recent_misses(int64_t p_since_seq = 0) override;
 	virtual Vector<RenderingServerTypes::FrameProfileArea> get_frame_profile() override;
 	virtual uint64_t get_frame_profile_frame() override;
 

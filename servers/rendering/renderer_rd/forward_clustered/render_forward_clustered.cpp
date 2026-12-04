@@ -540,7 +540,15 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, pipeline_source);
+				bool submitted = false;
+				bool first_draw = false;
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, pipeline_source, &submitted, &first_draw);
+				if (unlikely(submitted)) {
+					RenderForwardClusteredPSO::note_submitted(shader, pipeline_key, pipeline_hash, mesh_storage->mesh_surface_get_format(mesh_surface), surf->owner->mesh_instance.is_valid(), pipeline_motion_vectors, emulate_point_size, pipeline_source);
+				}
+				if (unlikely(first_draw)) {
+					RenderForwardClusteredPSO::note_drawn(shader, pipeline_hash);
+				}
 
 				if (pipeline_rd.is_valid()) {
 					pipeline_valid = true;
@@ -4864,7 +4872,10 @@ void RenderForwardClustered::_mesh_compile_pipeline_for_surface(SceneShaderForwa
 		RenderForwardClusteredPSO::record(p_shader, r_pipeline_key, mesh_storage->mesh_surface_get_format(p_mesh_surface), p_instanced_surface, pipeline_motion_vectors, emulate_point_size);
 	}
 
-	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, p_ubershader);
+	const uint32_t pipeline_hash = r_pipeline_key.hash();
+	if (p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, pipeline_hash, p_source, p_ubershader)) {
+		RenderForwardClusteredPSO::note_submitted(p_shader, r_pipeline_key, pipeline_hash, mesh_storage->mesh_surface_get_format(p_mesh_surface), p_instanced_surface, pipeline_motion_vectors, emulate_point_size, p_source);
+	}
 
 	if (r_pipeline_pairs != nullptr) {
 		r_pipeline_pairs->push_back({ p_shader, r_pipeline_key });

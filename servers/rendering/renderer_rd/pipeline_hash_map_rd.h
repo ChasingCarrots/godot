@@ -73,7 +73,11 @@ private:
 	CreationFunction creation_function = nullptr;
 	Mutex *compilations_mutex = nullptr;
 	uint32_t *compilations = nullptr;
-	RBMap<uint32_t, RID> hash_map;
+	struct PipelineEntry {
+		RID pipeline;
+		bool drawn = false;
+	};
+	RBMap<uint32_t, PipelineEntry> hash_map;
 	LocalVector<Pair<uint32_t, RID>> compiled_queue;
 	Mutex compiled_queue_mutex;
 	RBSet<uint32_t> compilation_set;
@@ -108,7 +112,7 @@ private:
 					continue;
 				}
 
-				hash_map[pair.first] = pair.second;
+				hash_map[pair.first] = { pair.second, false };
 				hashes_added.push_back(pair.first);
 			}
 
@@ -153,13 +157,15 @@ private:
 
 	// Compile on the calling thread. Waiting for the queued task instead can stall for seconds,
 	// because it sits behind every pipeline the loading meshes have already submitted.
-	void _compile_pipeline_inline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source) {
+	bool _compile_pipeline_inline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
+		bool newly_submitted = false;
 		{
 			MutexLock local_lock(local_mutex);
 			if (!compilation_set.has(p_key_hash)) {
 				compilation_set.insert(p_key_hash);
+				newly_submitted = true;
 
 				if (compilations_mutex != nullptr) {
 					MutexLock compilations_lock(*compilations_mutex);
@@ -173,6 +179,7 @@ private:
 		}
 
 		(creation_object->*creation_function)(p_key);
+		return newly_submitted;
 	}
 
 	// Drops a key the scheduler is still holding, because the caller is about to build it here.
@@ -207,13 +214,13 @@ public:
 	}
 
 	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
-	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
+	bool compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
 		MutexLock local_lock(local_mutex);
 		if (compilation_set.has(p_key_hash)) {
 			// Check if the pipeline was already submitted.
-			return;
+			return false;
 		}
 
 		// Record the pipeline as submitted, a task can't be started for it again.
@@ -266,12 +273,13 @@ public:
 			} else {
 				deferred.push_back(entry);
 			}
-			return;
+			return true;
 		}
 
 		// Queue a background compilation task.
 		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(creation_object, creation_function, p_key, p_high_priority, "PipelineCompilation");
 		compilation_tasks.insert(p_key_hash, task_id);
+		return true;
 	}
 
 	void wait_for_pipeline(uint32_t p_key_hash) {
@@ -314,8 +322,8 @@ public:
 	}
 
 	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
-	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
-		RBMap<uint32_t, RID>::Element *e = hash_map.find(p_key_hash);
+	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source, bool *r_submitted = nullptr, bool *r_first_draw = nullptr) {
+		typename RBMap<uint32_t, PipelineEntry>::Element *e = hash_map.find(p_key_hash);
 
 		if (e == nullptr) {
 			// Check if there's any new pipelines that need to be added and try again. This method triggers a mutex lock.
@@ -329,24 +337,42 @@ public:
 				// Callers of the waiting form have no fallback left, so a draw is blocked on this
 				// pipeline: build it here rather than wait for the next inter-frame batch.
 				_discard_deferred(p_key_hash);
-				_compile_pipeline_inline(p_key, p_key_hash, p_source);
+				const bool newly_submitted = _compile_pipeline_inline(p_key, p_key_hash, p_source);
+				if (r_submitted != nullptr && newly_submitted) {
+					*r_submitted = true;
+				}
 				_add_new_pipelines_to_map();
 
 				e = hash_map.find(p_key_hash);
 				if (e != nullptr) {
-					return e->value();
+					if (!e->value().drawn) {
+						e->value().drawn = true;
+						if (r_first_draw != nullptr) {
+							*r_first_draw = true;
+						}
+					}
+					return e->value().pipeline;
 				} else {
 					// Pipeline could not be compiled due to an internal error. Store an empty RID so compilation is not attempted again.
-					hash_map[p_key_hash] = RID();
+					hash_map[p_key_hash] = { RID(), false };
 					return RID();
 				}
 			} else {
 				// Request compilation. The method will ignore the request if it's already being compiled.
-				compile_pipeline(p_key, p_key_hash, p_source, false);
+				const bool newly_submitted = compile_pipeline(p_key, p_key_hash, p_source, false);
+				if (r_submitted != nullptr && newly_submitted) {
+					*r_submitted = true;
+				}
 				return RID();
 			}
 		} else {
-			return e->value();
+			if (unlikely(!e->value().drawn)) {
+				e->value().drawn = true;
+				if (r_first_draw != nullptr) {
+					*r_first_draw = true;
+				}
+			}
+			return e->value().pipeline;
 		}
 	}
 
@@ -360,8 +386,8 @@ public:
 		_wait_for_all_pipelines();
 		_add_new_pipelines_to_map();
 
-		for (KeyValue<uint32_t, RID> entry : hash_map) {
-			RD::get_singleton()->free_rid(entry.value);
+		for (KeyValue<uint32_t, PipelineEntry> entry : hash_map) {
+			RD::get_singleton()->free_rid(entry.value.pipeline);
 		}
 
 		hash_map.clear();
