@@ -271,6 +271,9 @@ struct SolveState {
 	int num_types = 0;
 	LocalVector<int> iface_tag_dist; // type_id * num_tags + tag_id -> min hops (-1 unreachable)
 	LocalVector<int> elem_tag_dist;  // value * num_tags + tag_id -> min hops (-1 unreachable)
+	LocalVector<int> iface_tag_dist_unconstrained; // excludes ancestor-constrained elements
+	LocalVector<int> elem_tag_dist_unconstrained;
+	LocalVector<int> ancestor_constrained_tags;
 	int max_req_tags_per_elem = 1;
 
 	// --- FIXED state ---
@@ -1044,20 +1047,86 @@ static int _value_forbids_leaf_rule(const SolveState &st, int p_value) {
 	return -1;
 }
 
+static void _compute_reachability_tables(
+		const SolveState &st,
+		const LocalVector<bool> &p_elem_forbidden,
+		LocalVector<int> &r_iface_dist,
+		LocalVector<int> &r_elem_dist) {
+	r_iface_dist.resize(st.num_types * st.num_tags);
+	r_elem_dist.resize(st.num_values * st.num_tags);
+	for (uint32_t i = 0; i < r_iface_dist.size(); i++) {
+		r_iface_dist[i] = -1;
+	}
+	for (uint32_t i = 0; i < r_elem_dist.size(); i++) {
+		r_elem_dist[i] = -1;
+	}
+	for (int v = 0; v < st.num_values; v++) {
+		if (!p_elem_forbidden[v]) {
+			for (int t : st.elements[v].tag_ids) {
+				r_elem_dist[v * st.num_tags + t] = 0;
+			}
+		}
+	}
+
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (int type_id = 0; type_id < st.num_types; type_id++) {
+			AHashMap<int, LocalVector<IfaceRef>>::ConstIterator it = st.iface_by_type.find(type_id);
+			if (!it) {
+				continue;
+			}
+			for (const IfaceRef &ir : it->value) {
+				const int v = ir.value;
+				if (p_elem_forbidden[v]) {
+					continue;
+				}
+				const bool v_leaf_only = (_value_requires_leaf_rule(st, v) >= 0);
+				for (int t = 0; t < st.num_tags; t++) {
+					const int d = r_elem_dist[v * st.num_tags + t];
+					if (d < 0) {
+						continue;
+					}
+					if (v_leaf_only && d > 0) {
+						continue; // leaf-required element cannot bridge to other elements
+					}
+					const int cand_dist = 1 + d;
+					int &cur = r_iface_dist[type_id * st.num_tags + t];
+					if (cur < 0 || cand_dist < cur) {
+						cur = cand_dist;
+						changed = true;
+					}
+				}
+			}
+		}
+		for (int v = 0; v < st.num_values; v++) {
+			if (p_elem_forbidden[v] || _value_requires_leaf_rule(st, v) >= 0) {
+				continue;
+			}
+			const ElementInfo &e = st.elements[v];
+			for (const IfaceInfo &ii : e.interfaces) {
+				for (int t = 0; t < st.num_tags; t++) {
+					const int d = r_iface_dist[ii.type_id * st.num_tags + t];
+					if (d < 0) {
+						continue;
+					}
+					int &cur = r_elem_dist[v * st.num_tags + t];
+					if (cur < 0 || d < cur) {
+						cur = d;
+						changed = true;
+					}
+				}
+			}
+		}
+	}
+}
+
 // Precomputes static hop distances from every (value, interface_type) to every tag
 // for GROW forward-pruning and goal-directed candidate boosting.
 static void _build_grow_reachability(SolveState &st) {
 	st.num_types = (int)st.type_intern.size();
 	if (st.num_tags <= 0 || st.num_values <= 0 || st.num_types <= 0) {
 		return;
-	}
-	st.iface_tag_dist.resize(st.num_types * st.num_tags);
-	st.elem_tag_dist.resize(st.num_values * st.num_tags);
-	for (uint32_t i = 0; i < st.iface_tag_dist.size(); i++) {
-		st.iface_tag_dist[i] = -1;
-	}
-	for (uint32_t i = 0; i < st.elem_tag_dist.size(); i++) {
-		st.elem_tag_dist[i] = -1;
 	}
 
 	LocalVector<bool> elem_forbidden;
@@ -1071,11 +1140,6 @@ static void _build_grow_reachability(SolveState &st) {
 			}
 		}
 		elem_forbidden[v] = bad;
-		if (!bad) {
-			for (int t : st.elements[v].tag_ids) {
-				st.elem_tag_dist[v * st.num_tags + t] = 0;
-			}
-		}
 	}
 
 	// Sound upper bound on how many required CountByTag(min) tags one element can satisfy.
@@ -1095,57 +1159,249 @@ static void _build_grow_reachability(SolveState &st) {
 		}
 	}
 
-	bool changed = true;
-	while (changed) {
-		changed = false;
-		for (int type_id = 0; type_id < st.num_types; type_id++) {
-			AHashMap<int, LocalVector<IfaceRef>>::Iterator it = st.iface_by_type.find(type_id);
-			if (!it) {
+	_compute_reachability_tables(st, elem_forbidden, st.iface_tag_dist, st.elem_tag_dist);
+
+	st.ancestor_constrained_tags.clear();
+	for (const ReqRule &r : st.reqs) {
+		if (st.ancestor_constrained_tags.find(r.tag) == -1) {
+			st.ancestor_constrained_tags.push_back(r.tag);
+		}
+	}
+	for (const AncestorIfaceRule &r : st.ancestor_ifaces) {
+		if (st.ancestor_constrained_tags.find(r.tag) == -1) {
+			st.ancestor_constrained_tags.push_back(r.tag);
+		}
+	}
+	if (!st.ancestor_constrained_tags.is_empty()) {
+		for (int v = 0; v < st.num_values; v++) {
+			if (elem_forbidden[v]) {
 				continue;
 			}
-			for (const IfaceRef &ir : it->value) {
-				const int v = ir.value;
-				if (elem_forbidden[v]) {
-					continue;
-				}
-				const bool v_leaf_only = (_value_requires_leaf_rule(st, v) >= 0);
-				for (int t = 0; t < st.num_tags; t++) {
-					const int d = st.elem_tag_dist[v * st.num_tags + t];
-					if (d < 0) {
-						continue;
-					}
-					if (v_leaf_only && d > 0) {
-						continue; // leaf-required element cannot bridge to other elements
-					}
-					const int cand_dist = 1 + d;
-					int &cur = st.iface_tag_dist[type_id * st.num_tags + t];
-					if (cur < 0 || cand_dist < cur) {
-						cur = cand_dist;
-						changed = true;
-					}
+			for (int ct : st.ancestor_constrained_tags) {
+				if (st.value_has_tag(v, ct)) {
+					elem_forbidden[v] = true;
+					break;
 				}
 			}
 		}
-		for (int v = 0; v < st.num_values; v++) {
-			if (elem_forbidden[v] || _value_requires_leaf_rule(st, v) >= 0) {
+		_compute_reachability_tables(st, elem_forbidden, st.iface_tag_dist_unconstrained, st.elem_tag_dist_unconstrained);
+	}
+}
+
+static bool _tag_at_max(const SolveState &st, int p_tag) {
+	for (const CountRule &cr : st.counts) {
+		if (cr.tag == p_tag && cr.mx >= 0 && st.tag_count[cr.tag] >= cr.mx) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Sound hop lower bound from open interface `p_oi` to tag `p_tag` accounting for
+// RequiresTagBefore and AncestorInterfaceTagAllowed (-1 = impossible in this subtree).
+static int _open_iface_tag_constraint_dist(
+		const SolveState &st,
+		const OpenIface &p_oi,
+		int p_tag,
+		int &r_blocking_rule,
+		int &r_prereq_tag) {
+	r_blocking_rule = -1;
+	r_prereq_tag = -1;
+	const int type_id = st.elements[st.placed[p_oi.node].value].interfaces[p_oi.iface].type_id;
+	int dist = st.iface_tag_dist[type_id * st.num_tags + p_tag];
+	if (dist < 0) {
+		return -1;
+	}
+	if (st.ancestor_constrained_tags.is_empty()) {
+		return dist;
+	}
+
+	// RequiresTagBefore: missing ancestor tags must be placed strictly below `p_oi` first.
+	if (!st.reqs.is_empty()) {
+		LocalVector<int> chain;
+		bool chain_built = false;
+		for (const ReqRule &r : st.reqs) {
+			if (r.tag != p_tag) {
 				continue;
 			}
-			const ElementInfo &e = st.elements[v];
-			for (const IfaceInfo &ii : e.interfaces) {
-				for (int t = 0; t < st.num_tags; t++) {
-					const int d = st.iface_tag_dist[ii.type_id * st.num_tags + t];
-					if (d < 0) {
-						continue;
+			if (!chain_built) {
+				for (int n = p_oi.node; n >= 0; n = st.placed[n].parent) {
+					chain.push_back(n);
+				}
+				chain_built = true;
+			}
+			if (!r.as_stack) {
+				for (int rt : r.req) {
+					bool found = false;
+					for (int n : chain) {
+						if (st.value_has_tag(st.placed[n].value, rt)) {
+							found = true;
+							break;
+						}
 					}
-					int &cur = st.elem_tag_dist[v * st.num_tags + t];
-					if (cur < 0 || d < cur) {
-						cur = d;
-						changed = true;
+					if (!found) {
+						if (_tag_at_max(st, rt)) {
+							r_blocking_rule = r.rule;
+							return -1;
+						}
+						const int d_rt = st.iface_tag_dist[type_id * st.num_tags + rt];
+						if (d_rt < 0) {
+							r_blocking_rule = r.rule;
+							return -1;
+						}
+						if (d_rt + 1 > dist) {
+							dist = d_rt + 1;
+						}
+						if (r_prereq_tag < 0) {
+							r_prereq_tag = rt;
+						}
+					}
+				}
+			} else {
+				int matched = 0;
+				const int req_n = (int)r.req.size();
+				for (int i = (int)chain.size() - 1; i >= 0 && matched < req_n; i--) {
+					const int nv = st.placed[chain[i]].value;
+					for (int k = matched; k < req_n; k++) {
+						if (st.value_has_tag(nv, r.req[k]) && k == matched) {
+							matched++;
+						}
+					}
+				}
+				for (int k = matched; k < req_n; k++) {
+					const int rt = r.req[k];
+					if (_tag_at_max(st, rt)) {
+						r_blocking_rule = r.rule;
+						return -1;
+					}
+					const int d_rt = st.iface_tag_dist[type_id * st.num_tags + rt];
+					if (d_rt < 0) {
+						r_blocking_rule = r.rule;
+						return -1;
+					}
+					if (d_rt + 1 > dist) {
+						dist = d_rt + 1;
+					}
+					if (r_prereq_tag < 0) {
+						r_prereq_tag = rt;
 					}
 				}
 			}
 		}
 	}
+
+	// AncestorInterfaceTagAllowed: if the nearest ancestor_tag exit lacks an allowed tag (or no
+	// ancestor is present yet when required), a new ancestor_tag must be placed below `p_oi` first.
+	for (const AncestorIfaceRule &r : st.ancestor_ifaces) {
+		if (r.tag != p_tag) {
+			continue;
+		}
+		int ancestor_node = -1;
+		int branch_iface = -1;
+		if (st.value_has_tag(st.placed[p_oi.node].value, r.ancestor_tag)) {
+			ancestor_node = p_oi.node;
+			branch_iface = p_oi.iface;
+		} else {
+			int curr = p_oi.node;
+			while (curr >= 0) {
+				const int p = st.placed[curr].parent;
+				if (p < 0) {
+					break;
+				}
+				if (st.value_has_tag(st.placed[p].value, r.ancestor_tag)) {
+					ancestor_node = p;
+					branch_iface = st.placed[curr].parent_iface;
+					break;
+				}
+				curr = p;
+			}
+		}
+
+		bool needs_new_ancestor = false;
+		if (ancestor_node < 0) {
+			needs_new_ancestor = r.require_ancestor_present;
+		} else {
+			const ElementInfo &ae = st.elements[st.placed[ancestor_node].value];
+			bool match = false;
+			if (branch_iface >= 0 && branch_iface < (int)ae.interfaces.size()) {
+				const IfaceInfo &ii = ae.interfaces[branch_iface];
+				for (int req_t : r.allowed) {
+					for (int t : ii.tag_ids) {
+						if (t == req_t) {
+							match = true;
+							break;
+						}
+					}
+					if (match) {
+						break;
+					}
+				}
+			}
+			needs_new_ancestor = !match;
+		}
+
+		if (needs_new_ancestor) {
+			if (_tag_at_max(st, r.ancestor_tag)) {
+				r_blocking_rule = r.rule;
+				return -1;
+			}
+			const int d_anc = st.iface_tag_dist[type_id * st.num_tags + r.ancestor_tag];
+			if (d_anc < 0) {
+				r_blocking_rule = r.rule;
+				return -1;
+			}
+			if (d_anc + 1 > dist) {
+				dist = d_anc + 1;
+			}
+			if (r_prereq_tag < 0) {
+				r_prereq_tag = r.ancestor_tag;
+			}
+		}
+	}
+
+	return dist;
+}
+
+static bool _open_iface_all_constrained_blocked(const SolveState &st, const OpenIface &p_oi, int &r_blocking_rule) {
+	r_blocking_rule = -1;
+	if (st.ancestor_constrained_tags.is_empty()) {
+		return false;
+	}
+	for (int ct : st.ancestor_constrained_tags) {
+		int br = -1;
+		int prereq = -1;
+		if (_open_iface_tag_constraint_dist(st, p_oi, ct, br, prereq) >= 0) {
+			return false;
+		}
+		if (br >= 0 && r_blocking_rule < 0) {
+			r_blocking_rule = br;
+		}
+	}
+	return true;
+}
+
+static int _open_iface_min_dist_to_tag(
+		const SolveState &st,
+		const OpenIface &p_oi,
+		int p_tag,
+		bool p_all_constrained_blocked,
+		int p_all_blocked_rule,
+		int &r_blocking_rule,
+		int &r_prereq_tag) {
+	r_blocking_rule = -1;
+	r_prereq_tag = -1;
+	const int type_id = st.elements[st.placed[p_oi.node].value].interfaces[p_oi.iface].type_id;
+	if (st.ancestor_constrained_tags.is_empty()) {
+		return st.iface_tag_dist[type_id * st.num_tags + p_tag];
+	}
+	if (p_all_constrained_blocked) {
+		const int d = st.iface_tag_dist_unconstrained[type_id * st.num_tags + p_tag];
+		if (d < 0 && st.iface_tag_dist[type_id * st.num_tags + p_tag] >= 0) {
+			r_blocking_rule = p_all_blocked_rule;
+		}
+		return d;
+	}
+	return _open_iface_tag_constraint_dist(st, p_oi, p_tag, r_blocking_rule, r_prereq_tag);
 }
 
 static bool _grow_complete(SolveState &st) {
@@ -1331,21 +1587,43 @@ static bool _grow_expand(SolveState &st) {
 		}
 		return false;
 	}
+	bool tail_all_blocked = false;
+	int tail_blocked_rule = -1;
 	if (remaining_needed_tags > 0 && !st.iface_tag_dist.is_empty()) {
+		LocalVector<uint8_t> oi_all_blocked;
+		LocalVector<int> oi_blocked_rule;
+		if (!st.ancestor_constrained_tags.is_empty()) {
+			oi_all_blocked.resize(st.frontier.size());
+			oi_blocked_rule.resize(st.frontier.size());
+			for (uint32_t i = 0; i < st.frontier.size(); i++) {
+				int br = -1;
+				oi_all_blocked[i] = _open_iface_all_constrained_blocked(st, st.frontier[i], br) ? 1 : 0;
+				oi_blocked_rule[i] = br;
+			}
+			tail_all_blocked = oi_all_blocked[st.frontier.size() - 1] != 0;
+			tail_blocked_rule = oi_blocked_rule[st.frontier.size() - 1];
+		}
 		for (const CountRule &cr : st.counts) {
 			if (st.tag_count[cr.tag] >= cr.mn) {
 				continue;
 			}
 			int best_dist = -1;
-			for (const OpenIface &oi : st.frontier) {
-				const int type_id = st.elements[st.placed[oi.node].value].interfaces[oi.iface].type_id;
-				const int d = st.iface_tag_dist[type_id * st.num_tags + cr.tag];
+			int blocking_rule = -1;
+			for (uint32_t i = 0; i < st.frontier.size(); i++) {
+				const bool all_blk = !oi_all_blocked.is_empty() && oi_all_blocked[i] != 0;
+				const int blk_r = !oi_blocked_rule.is_empty() ? oi_blocked_rule[i] : -1;
+				int br = -1;
+				int prereq = -1;
+				const int d = _open_iface_min_dist_to_tag(st, st.frontier[i], cr.tag, all_blk, blk_r, br, prereq);
 				if (d >= 0 && (best_dist < 0 || d < best_dist)) {
 					best_dist = d;
 				}
+				if (br >= 0 && blocking_rule < 0) {
+					blocking_rule = br;
+				}
 			}
 			if (best_dist < 0 || (st.max_elements >= 0 && best_dist > remaining_slots)) {
-				st.wipeout(cr.rule);
+				st.wipeout((best_dist < 0 && blocking_rule >= 0) ? blocking_rule : cr.rule);
 				return false;
 			}
 		}
@@ -1358,19 +1636,51 @@ static bool _grow_expand(SolveState &st) {
 	const ElementInfo &owner = st.elements[st.placed[f.node].value];
 	const IfaceInfo &fi = owner.interfaces[f.iface];
 
+	const bool urgent = (st.max_elements >= 0 && remaining_slots <= min_rooms_needed + 2);
+	LocalVector<int> f_cr_dist;
+	LocalVector<int> f_cr_prereq;
+	bool f_can_reach_any_unmet = false;
+	if (remaining_needed_tags > 0 && !st.iface_tag_dist.is_empty()) {
+		f_cr_dist.resize(st.counts.size());
+		f_cr_prereq.resize(st.counts.size());
+		for (uint32_t ci = 0; ci < st.counts.size(); ci++) {
+			const CountRule &cr = st.counts[ci];
+			if (st.tag_count[cr.tag] >= cr.mn) {
+				f_cr_dist[ci] = -1;
+				f_cr_prereq[ci] = -1;
+				continue;
+			}
+			int br = -1;
+			int prereq = -1;
+			const int d = _open_iface_min_dist_to_tag(st, f, cr.tag, tail_all_blocked, tail_blocked_rule, br, prereq);
+			f_cr_dist[ci] = d;
+			f_cr_prereq[ci] = prereq;
+			if (d >= 0) {
+				f_can_reach_any_unmet = true;
+			}
+		}
+	}
+
 	// Build the candidate set for this interface.
 	LocalVector<Candidate> cands;
 	const bool can_skip_cap = (remaining_needed_tags > 0 && st.frontier.is_empty());
 	if (!fi.required && !can_skip_cap) {
 		Candidate cap;
 		cap.cap = true;
-		float cap_w = (remaining_needed_tags > 0 && st.frontier.size() <= 2) ? 0.15f : 1.0f;
+		float cap_w = 1.0f;
+		if (remaining_needed_tags > 0) {
+			if (!st.iface_tag_dist.is_empty() && !f_can_reach_any_unmet) {
+				cap_w = urgent ? 8.0f : 2.0f;
+			} else if (st.frontier.size() <= 2) {
+				cap_w = 0.15f;
+			}
+		}
 		cap.key = st.weighted_key(cap_w);
 		cands.push_back(cap);
 	}
 	const bool at_cap = (st.max_elements >= 0 && (int)st.placed.size() >= st.max_elements);
 	if (!at_cap) {
-		const bool urgent = (st.max_elements >= 0 && remaining_slots <= min_rooms_needed + 2);
+		const LocalVector<int> &elem_dist_table = tail_all_blocked ? st.elem_tag_dist_unconstrained : st.elem_tag_dist;
 		AHashMap<int, LocalVector<IfaceRef>>::Iterator it = st.iface_by_type.find(fi.type_id);
 		if (it) {
 			for (const IfaceRef &ir : it->value) {
@@ -1378,13 +1688,14 @@ static bool _grow_expand(SolveState &st) {
 				c.value = ir.value;
 				c.iface = ir.iface;
 				float w = st.elements[ir.value].weight;
-				if (remaining_needed_tags > 0 && !st.elem_tag_dist.is_empty()) {
+				if (remaining_needed_tags > 0 && f_can_reach_any_unmet && !elem_dist_table.is_empty()) {
 					int best_d = -1;
-					for (const CountRule &cr : st.counts) {
-						if (st.tag_count[cr.tag] >= cr.mn) {
+					for (uint32_t ci = 0; ci < st.counts.size(); ci++) {
+						if (f_cr_dist[ci] < 0) {
 							continue;
 						}
-						const int d = st.elem_tag_dist[ir.value * st.num_tags + cr.tag];
+						const int target_tag = (f_cr_prereq[ci] >= 0) ? f_cr_prereq[ci] : st.counts[ci].tag;
+						const int d = elem_dist_table[ir.value * st.num_tags + target_tag];
 						if (d >= 0 && (best_d < 0 || d < best_d)) {
 							best_d = d;
 						}
