@@ -910,6 +910,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 #endif
 
 		instance_data.set_compressed_aabb(surface_aabb);
+		instance_data.compressed_aabb_position[3] = inst->z_clip_scale;
 		instance_data.material_feedback_index = material_feedback_index;
 		instance_data.set_uv_scale(uv_scale);
 
@@ -1013,6 +1014,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 		if (inst->non_uniform_scale) {
 			flags |= INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE;
+		}
+		if (inst->disable_receive_shadows) {
+			flags |= INSTANCE_DATA_FLAG_DISABLE_RECEIVE_SHADOWS;
 		}
 		bool uses_lightmap = false;
 		bool uses_lightmap_specular = false;

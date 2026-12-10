@@ -133,6 +133,8 @@ private:
 	VisibilityRangeFadeMode visibility_range_fade_mode = VISIBILITY_RANGE_FADE_DISABLED;
 
 	float transparency = 0.0f;
+	bool disable_receive_shadows = false;
+	float z_clip_scale = 1.0f;
 
 	float lod_bias = 1.0;
 
@@ -161,6 +163,12 @@ public:
 
 	void set_transparency(float p_transparency);
 	float get_transparency() const;
+
+	void set_disable_receive_shadows(bool p_disable);
+	bool get_disable_receive_shadows() const;
+
+	void set_z_clip_scale(float p_z_clip_scale);
+	float get_z_clip_scale() const;
 
 	void set_visibility_range_begin(float p_dist);
 	float get_visibility_range_begin() const;

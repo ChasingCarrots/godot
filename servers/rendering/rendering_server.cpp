@@ -3257,6 +3257,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("instance_set_surface_override_material", "instance", "surface", "material"), &RenderingServer::instance_set_surface_override_material);
 	ClassDB::bind_method(D_METHOD("instance_set_visible", "instance", "visible"), &RenderingServer::instance_set_visible);
 	ClassDB::bind_method(D_METHOD("instance_geometry_set_transparency", "instance", "transparency"), &RenderingServer::instance_geometry_set_transparency);
+	ClassDB::bind_method(D_METHOD("instance_geometry_set_disable_receive_shadows", "instance", "disable"), &RenderingServer::instance_geometry_set_disable_receive_shadows);
+	ClassDB::bind_method(D_METHOD("instance_geometry_set_z_clip_scale", "instance", "z_clip_scale"), &RenderingServer::instance_geometry_set_z_clip_scale);
 
 	ClassDB::bind_method(D_METHOD("instance_teleport", "instance"), &RenderingServer::instance_teleport);
 

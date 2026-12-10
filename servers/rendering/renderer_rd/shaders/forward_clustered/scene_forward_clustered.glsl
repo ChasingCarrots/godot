@@ -697,11 +697,15 @@ void vertex_shader(vec3 vertex_input,
 	}
 #endif
 
+	{
+		float instance_z_clip_scale = instances.data[instance_index].compressed_aabb_position_pad.w;
 #ifdef Z_CLIP_SCALE_USED
-	if (!bool(scene_data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)) {
-		gl_Position.z = mix(gl_Position.w, gl_Position.z, z_clip_scale);
-	}
+		instance_z_clip_scale *= z_clip_scale;
 #endif
+		if (instance_z_clip_scale < 1.0 && !bool(scene_data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)) {
+			gl_Position.z = mix(gl_Position.w, gl_Position.z, instance_z_clip_scale);
+		}
+	}
 
 #ifdef POINT_SIZE_USED
 	if (sc_emulate_point_size) {
@@ -2366,6 +2370,8 @@ void fragment_shader(in SceneData scene_data) {
 	direct_specular_light += specular_light_interp.rgb * f0;
 #endif
 
+	const bool receive_shadows = !bool(instances.data[instance_index].flags & INSTANCE_FLAGS_DISABLE_RECEIVE_SHADOWS);
+
 	{ // Directional light.
 
 		// Do shadow and lighting in two passes to reduce register pressure.
@@ -2374,6 +2380,8 @@ void fragment_shader(in SceneData scene_data) {
 		uint shadow1 = 0;
 
 		float shadowmask = 1.0;
+
+		if (receive_shadows) {
 
 #ifdef USE_LIGHTMAP
 		uint shadowmask_mode = LIGHTMAP_SHADOWMASK_MODE_NONE;
@@ -2652,6 +2660,7 @@ void fragment_shader(in SceneData scene_data) {
 			shadow0 |= uint(clamp(shadowmask * 255.0, 0.0, 255.0));
 		}
 #endif // USE_LIGHTMAP
+		} // receive_shadows
 
 #endif // SHADOWS_DISABLED
 
@@ -2673,7 +2682,7 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef LIGHT_TRANSMITTANCE_USED
 			float transmittance_z = transmittance_depth;
 #ifndef SHADOWS_DISABLED
-			if (directional_lights.data[i].shadow_opacity > 0.001) {
+			if (receive_shadows && directional_lights.data[i].shadow_opacity > 0.001) {
 				float depth_z = -vertex.z;
 
 				if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
@@ -2723,13 +2732,15 @@ void fragment_shader(in SceneData scene_data) {
 
 			float shadow = 1.0;
 #ifndef SHADOWS_DISABLED
-			if (i < 4) {
-				shadow = float(shadow0 >> (i * 8u) & 0xFFu) / 255.0;
-			} else {
-				shadow = float(shadow1 >> ((i - 4u) * 8u) & 0xFFu) / 255.0;
-			}
+			if (receive_shadows) {
+				if (i < 4) {
+					shadow = float(shadow0 >> (i * 8u) & 0xFFu) / 255.0;
+				} else {
+					shadow = float(shadow1 >> ((i - 4u) * 8u) & 0xFFu) / 255.0;
+				}
 
-			shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
+				shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
+			}
 #endif
 
 			blur_shadow(shadow);
@@ -2821,7 +2832,7 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
-				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+				light_process_omni(light_index, receive_shadows, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif
@@ -2882,7 +2893,7 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
-				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+				light_process_spot(light_index, receive_shadows, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif
@@ -2943,7 +2954,7 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
-				light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+				light_process_area(light_index, receive_shadows, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
 #endif

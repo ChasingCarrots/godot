@@ -110,6 +110,14 @@ void RenderGeometryInstanceBase::set_transparency(float p_transparency) {
 	force_alpha = CLAMP(1.0 - p_transparency, 0, 1);
 }
 
+void RenderGeometryInstanceBase::set_disable_receive_shadows(bool p_disable) {
+	disable_receive_shadows = p_disable;
+}
+
+void RenderGeometryInstanceBase::set_z_clip_scale(float p_z_clip_scale) {
+	z_clip_scale = CLAMP(p_z_clip_scale, 0.01f, 1.0f);
+}
+
 void RenderGeometryInstanceBase::set_use_baked_light(bool p_enable) {
 	data->use_baked_light = p_enable;
 
