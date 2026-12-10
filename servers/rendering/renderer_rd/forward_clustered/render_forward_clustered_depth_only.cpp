@@ -51,7 +51,7 @@ bool RenderForwardClustered::_render_depth_only(RenderDataRD *p_render_data, con
 	_setup_lightmaps(p_render_data, *p_render_data->lightmaps, scene_data->cam_transform);
 	_setup_voxelgis(*p_render_data->voxel_gi_instances);
 
-	const uint32_t uniform_buffer_index = _setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
+	const uint32_t uniform_buffer_index = _setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false, false, false, 0);
 
 	// May have changed due to the above.
 	_update_render_base_uniform_set();
