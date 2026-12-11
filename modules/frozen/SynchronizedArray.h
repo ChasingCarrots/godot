@@ -42,6 +42,9 @@ public:
 	static Ref<SynchronizedArray> create_for_composite_node(CompositeNode *p_owner, uint8_t p_array_id);
 
 	void emit_element_changed(ElementChangeType change_type, Variant value, int index);
+	void serialize_snapshot_contents(Ref<StreamPeerBuffer> &p_buf) const;
+	void populate_silent_from_snapshot(Ref<StreamPeerBuffer> &p_buf);
+	void emit_all_added_after_snapshot();
 
 	void remote_sync_all(int sender_id, int number_of_elements, PackedByteArray elements_buffer, int uncompressed_size);
 	void remote_append(int sender_id, Variant value);

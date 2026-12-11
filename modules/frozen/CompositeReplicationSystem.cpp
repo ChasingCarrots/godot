@@ -4,6 +4,8 @@
 #include "CompositeNode.h"
 #include "SynchronizedArray.h"
 
+#include "core/config/engine.h"
+#include "core/io/compression.h"
 #include "core/io/marshalls.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
@@ -21,6 +23,12 @@ struct EntityBytesPair {
 struct EntityBytesDescending {
 	bool operator()(const EntityBytesPair &a, const EntityBytesPair &b) const {
 		return a.bytes > b.bytes;
+	}
+};
+
+struct NodeNetIDAscending {
+	bool operator()(const CompositeNode *a, const CompositeNode *b) const {
+		return a->get_composite_id() < b->get_composite_id();
 	}
 };
 
@@ -45,6 +53,26 @@ void CompositeReplicationSystem::_bind_methods() {
 			&CompositeReplicationSystem::get_stats);
 	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("set_peer_viewer", "peer_id", "viewer_node"),
 			&CompositeReplicationSystem::set_peer_viewer);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("set_peer_staging", "peer_id", "staging"),
+			&CompositeReplicationSystem::set_peer_staging);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("is_peer_staging", "peer_id"),
+			&CompositeReplicationSystem::is_peer_staging);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("build_baseline_snapshot"),
+			&CompositeReplicationSystem::build_baseline_snapshot);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("send_late_join_snapshot", "peer_id", "spawn_table", "baseline_snapshot"),
+			&CompositeReplicationSystem::send_late_join_snapshot);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("begin_client_late_join"),
+			&CompositeReplicationSystem::begin_client_late_join);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("cancel_client_late_join"),
+			&CompositeReplicationSystem::cancel_client_late_join);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("has_pending_late_join_bundle"),
+			&CompositeReplicationSystem::has_pending_late_join_bundle);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("take_pending_late_join_bundle"),
+			&CompositeReplicationSystem::take_pending_late_join_bundle);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("apply_baseline_snapshot", "snapshot_bytes"),
+			&CompositeReplicationSystem::apply_baseline_snapshot);
+	ClassDB::bind_static_method("CompositeReplicationSystem", D_METHOD("flush_deferred_post_snapshot_packets"),
+			&CompositeReplicationSystem::flush_deferred_post_snapshot_packets);
 }
 
 void CompositeReplicationSystem::initialize(CommunicationLineSystem *p_cls) {
@@ -144,7 +172,7 @@ void CompositeReplicationSystem::on_peer_connected(int p_peer_id) {
 	if (!_peer_states.has(p_peer_id)) {
 		_peer_states.insert(p_peer_id, PeerReplicationState());
 	}
-	if (_cls != nullptr && !_cls->is_server() && p_peer_id == _cls->get_server_id()) {
+	if (_cls != nullptr && !_cls->is_server() && p_peer_id == _cls->get_server_id() && !_client_awaiting_baseline_snapshot) {
 		// Re-announce any CompositeNodes that already entered the tree before connecting.
 		for (const KeyValue<StringName, CompositeNode *> &E : _nodes_by_path) {
 			CompositeNode *node = E.value;
@@ -160,6 +188,7 @@ void CompositeReplicationSystem::on_peer_connected(int p_peer_id) {
 
 void CompositeReplicationSystem::on_peer_disconnected(int p_peer_id) {
 	_peer_states.erase(p_peer_id);
+	_staging_peers.erase(p_peer_id);
 	_pending_announces_to_send.erase(p_peer_id);
 	_peer_viewers.erase(p_peer_id);
 
@@ -207,6 +236,7 @@ void CompositeReplicationSystem::on_peer_disconnected(int p_peer_id) {
 
 void CompositeReplicationSystem::on_session_reset() {
 	_peer_states.clear();
+	_staging_peers.clear();
 	_pending_announces_to_send.clear();
 	_pending_announces_by_path.clear();
 	_pending_packets_by_net_id.clear();
@@ -214,6 +244,11 @@ void CompositeReplicationSystem::on_session_reset() {
 	_pending_ready_to_send.clear();
 	_dirty_reliable_nodes.clear();
 	_peer_viewers.clear();
+	_client_awaiting_baseline_snapshot = false;
+	_has_pending_late_join_bundle = false;
+	_pending_late_join_spawn_table.clear();
+	_pending_late_join_snapshot.clear();
+	_deferred_post_snapshot_packets.clear();
 
 	for (const KeyValue<StringName, CompositeNode *> &E : _nodes_by_path) {
 		if (E.value != nullptr) {
@@ -258,10 +293,12 @@ void CompositeReplicationSystem::register_node(CompositeNode *p_node) {
 			LocalVector<int> peers_copy = std::move(*waiting_peers);
 			_pending_client_ready_by_path.erase(path_key);
 			for (int peer_id : peers_copy) {
-				_on_client_node_ready(p_node, peer_id);
+				if (!_staging_peers.has(peer_id)) {
+					_on_client_node_ready(p_node, peer_id);
+				}
 			}
 		}
-	} else {
+	} else if (!_client_awaiting_baseline_snapshot) {
 		if (PendingAnnounce *pending = _pending_announces_by_path.getptr(path_key)) {
 			const uint32_t net_id = pending->net_id;
 			const int32_t auth_id = pending->authority_id;
@@ -341,7 +378,7 @@ void CompositeReplicationSystem::notify_node_authority(CompositeNode *p_node, in
 	const PackedByteArray pkt = _scratch_buf->get_data_array();
 
 	for (int peer_id : p_node->_ready_peers) {
-		if (!_peer_states.has(peer_id)) {
+		if (!_peer_states.has(peer_id) || _staging_peers.has(peer_id)) {
 			continue;
 		}
 		_flush_announces_for_peer(peer_id);
@@ -564,6 +601,9 @@ void CompositeReplicationSystem::_flush_reliable_batches() {
 		}
 		encode_uint16(broadcast_node_count, broadcast_buf.ptrw() + 1);
 		for (const KeyValue<int, PeerReplicationState> &E : _peer_states) {
+			if (_staging_peers.has(E.key)) {
+				continue;
+			}
 			_flush_announces_for_peer(E.key);
 			_send_raw(E.key, broadcast_buf, MultiplayerPeer::TRANSFER_MODE_RELIABLE, CommunicationLineSystem::CHANNEL_RELIABLE_CONTROL);
 		}
@@ -666,7 +706,7 @@ void CompositeReplicationSystem::_flush_reliable_batches() {
 		}
 		encode_uint16(static_cast<uint16_t>(node_record.size() - 2), node_record.ptrw());
 
-		const bool all_peers_ready = (common_skip_peer == -1) && (node->_ready_peers.size() == total_peers);
+		const bool all_peers_ready = (common_skip_peer == -1) && _staging_peers.is_empty() && (node->_ready_peers.size() == total_peers);
 		if (all_peers_ready) {
 			if (broadcast_node_count > 0 && broadcast_buf.size() + node_record.size() > MAX_BATCH_PAYLOAD_BYTES) {
 				flush_broadcast();
@@ -684,7 +724,7 @@ void CompositeReplicationSystem::_flush_reliable_batches() {
 			_record_entity_bytes(node->_composite_ID, node_record.size() * static_cast<int>(total_peers));
 		} else {
 			for (int peer_id : node->_ready_peers) {
-				if (peer_id == common_skip_peer || !_peer_states.has(peer_id)) {
+				if (peer_id == common_skip_peer || !_peer_states.has(peer_id) || _staging_peers.has(peer_id)) {
 					continue;
 				}
 				PeerReliableBatch &batch = per_peer_batches[peer_id];
@@ -879,7 +919,7 @@ void CompositeReplicationSystem::_tick_periodic_tier(bool p_high_freq) {
 			encode_uint16(static_cast<uint16_t>(record.size() - 2), record.ptrw());
 
 			for (int peer_id : node->_ready_peers) {
-				if (_peer_states.has(peer_id)) {
+				if (_peer_states.has(peer_id) && !_staging_peers.has(peer_id)) {
 					append_record_to_peer(peer_id, node->_composite_ID, record);
 				}
 			}
@@ -887,6 +927,9 @@ void CompositeReplicationSystem::_tick_periodic_tier(bool p_high_freq) {
 			// RELEVANCY_SPATIAL: evaluate per ready peer.
 			const uint64_t spatial_key = make_spatial_key(node->_composite_ID, p_high_freq);
 			for (int peer_id : node->_ready_peers) {
+				if (_staging_peers.has(peer_id)) {
+					continue;
+				}
 				PeerReplicationState *pstate = _peer_states.getptr(peer_id);
 				if (pstate == nullptr) {
 					continue;
@@ -981,28 +1024,547 @@ void CompositeReplicationSystem::_flush_unreliable_rpc_batches() {
 	}
 }
 
-void CompositeReplicationSystem::send_node_snapshot(CompositeNode *p_node, int p_peer_id, const PackedByteArray &p_compressed, uint32_t p_uncompressed_size) {
-	if (_cls == nullptr || p_node == nullptr || !_peer_states.has(p_peer_id)) {
+void CompositeReplicationSystem::set_peer_staging(int p_peer_id, bool p_staging) {
+	if (_singleton == nullptr || p_peer_id <= 0) {
 		return;
 	}
-	_flush_announces_for_peer(p_peer_id);
+	if (p_staging) {
+		_singleton->_staging_peers.insert(p_peer_id);
+	} else {
+		_singleton->_staging_peers.erase(p_peer_id);
+	}
+}
+
+bool CompositeReplicationSystem::is_peer_staging(int p_peer_id) {
+	if (_singleton == nullptr || p_peer_id <= 0) {
+		return false;
+	}
+	return _singleton->_staging_peers.has(p_peer_id);
+}
+
+PackedByteArray CompositeReplicationSystem::build_baseline_snapshot() {
+	if (_singleton == nullptr) {
+		return PackedByteArray();
+	}
+	// Commit any pending OnChange deltas for active peers so _reliable_version is up to date.
+	_singleton->_flush_reliable_batches();
+
+	LocalVector<CompositeNode *> nodes;
+	nodes.reserve(_singleton->_nodes_by_id.size());
+	for (const KeyValue<uint32_t, CompositeNode *> &E : _singleton->_nodes_by_id) {
+		if (E.value != nullptr && E.value->_composite_ID != CompositeNode::INVALID_ID) {
+			nodes.push_back(E.value);
+		}
+	}
+	nodes.sort_custom<NodeNetIDAscending>();
+	return _singleton->_build_nodes_snapshot_payload(nodes);
+}
+
+void CompositeReplicationSystem::send_late_join_snapshot(int p_peer_id, const PackedByteArray &p_spawn_table, const PackedByteArray &p_baseline_snapshot) {
+	if (_singleton == nullptr || _singleton->_cls == nullptr || p_peer_id <= 0) {
+		return;
+	}
+	if (!_singleton->_peer_states.has(p_peer_id)) {
+		_singleton->_staging_peers.erase(p_peer_id);
+		return;
+	}
+
+	const uint32_t spawn_uncompressed_size = static_cast<uint32_t>(p_spawn_table.size());
+	PackedByteArray spawn_compressed;
+	if (spawn_uncompressed_size > 0) {
+		const Compression::Mode mode = Compression::MODE_FASTLZ;
+		spawn_compressed.resize(Compression::get_max_compressed_buffer_size(spawn_uncompressed_size, mode));
+		int res = Compression::compress(spawn_compressed.ptrw(), p_spawn_table.ptr(), spawn_uncompressed_size, mode);
+		res = res >= 0 ? res : 0;
+		spawn_compressed.resize(res);
+	}
 
 	Ref<StreamPeerBuffer> pkt;
 	pkt.instantiate();
-	pkt->put_u8(PKT_SNAPSHOT);
-	pkt->put_u32(p_node->_composite_ID);
-	pkt->put_32(p_node->_initialized_authority_id);
-	pkt->put_u32(p_node->_reliable_version);
-	pkt->put_string(String(p_node->_registered_path_key));
-	pkt->put_u32(p_uncompressed_size);
-	pkt->put_u32(static_cast<uint32_t>(p_compressed.size()));
-	if (!p_compressed.is_empty()) {
-		pkt->put_data(p_compressed.ptr(), p_compressed.size());
+	pkt->put_u8(PKT_WORLD_SNAPSHOT);
+	pkt->put_u8(1); // is_full_baseline
+	pkt->put_u32(spawn_uncompressed_size);
+	pkt->put_u32(static_cast<uint32_t>(spawn_compressed.size()));
+	if (!spawn_compressed.is_empty()) {
+		pkt->put_data(spawn_compressed.ptr(), spawn_compressed.size());
+	}
+	pkt->put_u32(static_cast<uint32_t>(p_baseline_snapshot.size()));
+	if (!p_baseline_snapshot.is_empty()) {
+		pkt->put_data(p_baseline_snapshot.ptr(), p_baseline_snapshot.size());
 	}
 
 	const PackedByteArray bytes = pkt->get_data_array();
+	_singleton->_send_raw(p_peer_id, bytes, MultiplayerPeer::TRANSFER_MODE_RELIABLE, CommunicationLineSystem::CHANNEL_RELIABLE_BULK);
+
+	_singleton->_staging_peers.erase(p_peer_id);
+
+	// Mark peer ready on every live CompositeNode now covered by the baseline snapshot.
+	LocalVector<ObjectID> newly_ready_auth;
+	newly_ready_auth.reserve(_singleton->_nodes_by_id.size());
+	for (const KeyValue<uint32_t, CompositeNode *> &E : _singleton->_nodes_by_id) {
+		CompositeNode *node = E.value;
+		if (node == nullptr) {
+			continue;
+		}
+		const bool already_ready = node->_ready_peers.has(p_peer_id);
+		node->_mark_peer_ready(p_peer_id);
+		if (!already_ready && node->IsAuthority()) {
+			newly_ready_auth.push_back(node->get_instance_id());
+		}
+	}
+	for (const ObjectID &oid : newly_ready_auth) {
+		if (CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(oid))) {
+			node->emit_signal(SNAME("PeerReady"), p_peer_id);
+		}
+	}
+}
+
+void CompositeReplicationSystem::begin_client_late_join() {
+	if (_singleton == nullptr) {
+		return;
+	}
+	_singleton->_client_awaiting_baseline_snapshot = true;
+	_singleton->_has_pending_late_join_bundle = false;
+	_singleton->_pending_late_join_spawn_table.clear();
+	_singleton->_pending_late_join_snapshot.clear();
+	_singleton->_deferred_post_snapshot_packets.clear();
+	_singleton->_pending_ready_to_send.clear();
+	_singleton->_pending_announces_by_path.clear();
+	_singleton->_pending_packets_by_net_id.clear();
+}
+
+void CompositeReplicationSystem::cancel_client_late_join() {
+	if (_singleton == nullptr) {
+		return;
+	}
+	_singleton->_client_awaiting_baseline_snapshot = false;
+	_singleton->_has_pending_late_join_bundle = false;
+	_singleton->_pending_late_join_spawn_table.clear();
+	_singleton->_pending_late_join_snapshot.clear();
+	_singleton->_deferred_post_snapshot_packets.clear();
+}
+
+bool CompositeReplicationSystem::has_pending_late_join_bundle() {
+	return _singleton != nullptr && _singleton->_has_pending_late_join_bundle;
+}
+
+Dictionary CompositeReplicationSystem::take_pending_late_join_bundle() {
+	Dictionary out;
+	if (_singleton == nullptr || !_singleton->_has_pending_late_join_bundle) {
+		return out;
+	}
+	out["spawn_table"] = _singleton->_pending_late_join_spawn_table;
+	out["snapshot"] = _singleton->_pending_late_join_snapshot;
+	_singleton->_pending_late_join_spawn_table.clear();
+	_singleton->_pending_late_join_snapshot.clear();
+	_singleton->_has_pending_late_join_bundle = false;
+	return out;
+}
+
+void CompositeReplicationSystem::apply_baseline_snapshot(const PackedByteArray &p_snapshot_bytes) {
+	if (_singleton == nullptr) {
+		return;
+	}
+	_singleton->_apply_nodes_snapshot_payload(p_snapshot_bytes);
+	_singleton->_client_awaiting_baseline_snapshot = false;
+}
+
+void CompositeReplicationSystem::flush_deferred_post_snapshot_packets() {
+	if (_singleton == nullptr || _singleton->_deferred_post_snapshot_packets.is_empty()) {
+		return;
+	}
+	LocalVector<BufferedPacket> packets = std::move(_singleton->_deferred_post_snapshot_packets);
+	_singleton->_deferred_post_snapshot_packets.clear();
+	for (const BufferedPacket &bp : packets) {
+		Ref<StreamPeerBuffer> buf;
+		buf.instantiate();
+		buf->set_data_array(bp.data);
+		_singleton->on_packet_received(bp.from_peer_id, bp.packet_type, buf);
+	}
+}
+
+PackedByteArray CompositeReplicationSystem::_build_nodes_snapshot_payload(const LocalVector<CompositeNode *> &p_nodes) {
+	GodotProfileFunction();
+	Ref<StreamPeerBuffer> raw;
+	raw.instantiate();
+	raw->put_float(CompositeNode::GameTime());
+	raw->put_u32(static_cast<uint32_t>(Engine::get_singleton()->get_physics_frames()));
+	raw->put_u32(p_nodes.size());
+
+	Ref<StreamPeerBuffer> rec_buf;
+	rec_buf.instantiate();
+	for (CompositeNode *node : p_nodes) {
+		rec_buf->clear();
+		node->_serialize_snapshot_to_buffer(rec_buf);
+		const PackedByteArray rec_bytes = rec_buf->get_data_array();
+		raw->put_u32(static_cast<uint32_t>(rec_bytes.size()));
+		if (!rec_bytes.is_empty()) {
+			raw->put_data(rec_bytes.ptr(), rec_bytes.size());
+		}
+	}
+
+	const PackedByteArray uncompressed = raw->get_data_array();
+	const uint32_t uncompressed_size = static_cast<uint32_t>(uncompressed.size());
+	PackedByteArray compressed;
+	if (uncompressed_size > 0) {
+		const Compression::Mode mode = Compression::MODE_FASTLZ;
+		compressed.resize(Compression::get_max_compressed_buffer_size(uncompressed_size, mode));
+		int res = Compression::compress(compressed.ptrw(), uncompressed.ptr(), uncompressed_size, mode);
+		res = res >= 0 ? res : 0;
+		compressed.resize(res);
+	}
+
+	Ref<StreamPeerBuffer> out;
+	out.instantiate();
+	out->put_u32(uncompressed_size);
+	out->put_u32(static_cast<uint32_t>(compressed.size()));
+	if (!compressed.is_empty()) {
+		out->put_data(compressed.ptr(), compressed.size());
+	}
+	return out->get_data_array();
+}
+
+void CompositeReplicationSystem::_send_batch_snapshot(const LocalVector<CompositeNode *> &p_nodes, int p_peer_id) {
+	if (_cls == nullptr || p_nodes.is_empty() || !_peer_states.has(p_peer_id) || _staging_peers.has(p_peer_id)) {
+		return;
+	}
+	_flush_announces_for_peer(p_peer_id);
+	const PackedByteArray payload = _build_nodes_snapshot_payload(p_nodes);
+	Ref<StreamPeerBuffer> pkt;
+	pkt.instantiate();
+	pkt->put_u8(PKT_WORLD_SNAPSHOT);
+	pkt->put_u8(0); // non-baseline batch snapshot
+	pkt->put_u32(static_cast<uint32_t>(payload.size()));
+	if (!payload.is_empty()) {
+		pkt->put_data(payload.ptr(), payload.size());
+	}
+	const PackedByteArray bytes = pkt->get_data_array();
 	_send_raw(p_peer_id, bytes, MultiplayerPeer::TRANSFER_MODE_RELIABLE, CommunicationLineSystem::CHANNEL_RELIABLE_BULK);
-	_record_entity_bytes(p_node->_composite_ID, bytes.size());
+	if (p_nodes.size() == 1 && p_nodes[0] != nullptr) {
+		_record_entity_bytes(p_nodes[0]->_composite_ID, bytes.size());
+	}
+}
+
+void CompositeReplicationSystem::send_single_node_snapshot(CompositeNode *p_node, int p_peer_id) {
+	if (p_node == nullptr) {
+		return;
+	}
+	LocalVector<CompositeNode *> list;
+	list.push_back(p_node);
+	_send_batch_snapshot(list, p_peer_id);
+}
+
+void CompositeReplicationSystem::_apply_nodes_snapshot_payload(const PackedByteArray &p_payload) {
+	GodotProfileFunction();
+	if (p_payload.size() < 8) {
+		return;
+	}
+	Ref<StreamPeerBuffer> outer;
+	outer.instantiate();
+	outer->set_data_array(p_payload);
+	const uint32_t uncompressed_size = outer->get_u32();
+	const uint32_t compressed_size = outer->get_u32();
+	if (uncompressed_size == 0 || compressed_size == 0 || static_cast<uint32_t>(outer->get_available_bytes()) < compressed_size) {
+		return;
+	}
+	PackedByteArray compressed;
+	compressed.resize(compressed_size);
+	outer->get_data(compressed.ptrw(), compressed_size);
+
+	PackedByteArray uncompressed;
+	uncompressed.resize(uncompressed_size);
+	const int res = Compression::decompress(uncompressed.ptrw(), uncompressed_size, compressed.ptr(), compressed_size, Compression::MODE_FASTLZ);
+	if (res < 12) {
+		print_error("CompositeReplicationSystem::_apply_nodes_snapshot_payload: FastLZ decompression failed.");
+		return;
+	}
+	uncompressed.resize(res);
+
+	Ref<StreamPeerBuffer> buf;
+	buf.instantiate();
+	buf->set_data_array(uncompressed);
+
+	const float server_gametime = buf->get_float();
+	const uint32_t _server_physics_frame = buf->get_u32();
+	(void)_server_physics_frame;
+	const uint32_t node_count = buf->get_u32();
+	const float delta_since_sent = CompositeNode::GameTime() - server_gametime;
+
+	struct HookBlob {
+		StringName name;
+		PackedByteArray data;
+	};
+	struct SnapshotApplyNode {
+		ObjectID node_obj_id;
+		int32_t authority_id = -1;
+		bool should_fire_init_authority = false;
+		bool should_emit_peer_ready = false;
+		Vector<StringName> updated_data_names;
+		Vector<StringName> linear_movement_names;
+		Vector<Ref<SynchronizedArray>> populated_arrays;
+		Vector<HookBlob> hook_blobs;
+	};
+
+	LocalVector<SnapshotApplyNode> applied_nodes;
+	applied_nodes.reserve(node_count);
+
+	// Pass 1: Silent bind & populate across every node before any callback fires.
+	for (uint32_t n = 0; n < node_count; n++) {
+		if (buf->get_available_bytes() < 4) {
+			break;
+		}
+		const uint32_t rec_len = buf->get_u32();
+		if (static_cast<uint32_t>(buf->get_available_bytes()) < rec_len) {
+			break;
+		}
+		const int rec_end = buf->get_position() + static_cast<int>(rec_len);
+
+		const uint32_t net_id = buf->get_u32();
+		const int32_t authority_id = buf->get_32();
+		const uint32_t version = buf->get_u32();
+		const String path_str = buf->get_string();
+		const StringName path_key(path_str);
+
+		CompositeNode *node = get_node_by_id(net_id);
+		if (node == nullptr && path_key != StringName()) {
+			if (HashMap<StringName, CompositeNode *>::Iterator it = _nodes_by_path.find(path_key)) {
+				node = it->value;
+			}
+		}
+		if (node == nullptr) {
+			buf->seek(rec_end);
+			continue;
+		}
+
+		// Bind NetID silently.
+		if (net_id != CompositeNode::INVALID_ID && node->_composite_ID != net_id) {
+			const uint32_t old_id = node->_composite_ID;
+			node->_composite_ID = net_id;
+			if (old_id != CompositeNode::INVALID_ID) {
+				if (HashMap<uint32_t, CompositeNode *>::Iterator it = _nodes_by_id.find(old_id); it && it->value == node) {
+					_nodes_by_id.erase(old_id);
+				}
+			}
+			_nodes_by_id.insert(net_id, node);
+		}
+
+		SnapshotApplyNode entry;
+		entry.node_obj_id = node->get_instance_id();
+		entry.authority_id = authority_id;
+
+		if (authority_id != -1) {
+			const bool was_ready = node->_ready_peers.has(authority_id);
+			node->_mark_peer_ready(authority_id);
+			entry.should_emit_peer_ready = !was_ready;
+			if (!node->_authority_initialized || node->_initialized_authority_id != authority_id) {
+				node->_authority_initialized = true;
+				node->_initialized_authority_id = authority_id;
+				node->_is_authority = (authority_id == node->GetLocalMultiplayerID());
+				node->_has_recv_low_seq = false;
+				node->_has_recv_high_seq = false;
+				if (node->_is_authority && (!node->_sync_data_low_freq.is_empty() || !node->_sync_data_high_freq.is_empty())) {
+					register_periodic_node(node);
+				}
+				entry.should_fire_init_authority = true;
+			}
+		}
+
+		// Decode data sections silently.
+		if (buf->get_position() + 4 <= rec_end) {
+			const uint32_t data_bytes_len = buf->get_u32();
+			PackedByteArray data_bytes;
+			if (data_bytes_len > 0 && buf->get_position() + static_cast<int>(data_bytes_len) <= rec_end) {
+				data_bytes.resize(data_bytes_len);
+				buf->get_data(data_bytes.ptrw(), data_bytes_len);
+
+				int offset = 0;
+				auto decode_section = [&](int local_count, bool check_version, const auto &getter_name, const auto &getter_type) -> bool {
+					if (offset + 2 > data_bytes.size()) {
+						return false;
+					}
+					const int remote_count = static_cast<int>(decode_uint16(data_bytes.ptr() + offset));
+					offset += 2;
+					const int mask_bytes = (remote_count + 7) / 8;
+					if (offset + mask_bytes > data_bytes.size() || remote_count != local_count) {
+						return false;
+					}
+					const int mask_start = offset;
+					offset += mask_bytes;
+					for (int i = 0; i < local_count; i++) {
+						const uint8_t mask_byte = data_bytes[mask_start + (i / 8)];
+						if ((mask_byte & (1 << (i % 8))) == 0) {
+							continue;
+						}
+						const StringName name = getter_name(i);
+						const CompositeNode::DataSynchronizationType dtype = getter_type(i);
+						const int val_size = CompositeNode::_get_encoded_size(dtype);
+						if (offset + val_size > data_bytes.size()) {
+							return false;
+						}
+						if (check_version) {
+							if (static_cast<uint32_t>(i) < node->_on_change_recv_version.size() && node->_on_change_recv_version[i] > version) {
+								offset += val_size;
+								continue;
+							}
+							if (static_cast<uint32_t>(i) >= node->_on_change_recv_version.size()) {
+								node->_on_change_recv_version.resize_initialized(i + 1);
+							}
+							node->_on_change_recv_version[i] = version;
+						}
+						offset += node->_setDataFromPackage(name, data_bytes, offset, dtype, true);
+						entry.updated_data_names.push_back(name);
+						if (node->_linear_movement_with_velocity.has(name)) {
+							entry.linear_movement_names.push_back(name);
+						}
+					}
+					return true;
+				};
+
+				if (decode_section(
+							node->_sync_data_on_change_sorting.size(), true,
+							[&](int i) { return node->_sync_data_on_change_sorting[i]; },
+							[&](int i) { return node->_sync_data_on_change.getptr(node->_sync_data_on_change_sorting[i])->SyncType; })) {
+					if (decode_section(
+								node->_sync_data_high_freq.size(), false,
+								[&](int i) { return node->_sync_data_high_freq[i].DataName; },
+								[&](int i) { return node->_sync_data_high_freq[i].SyncType; })) {
+						decode_section(
+								node->_sync_data_low_freq.size(), false,
+								[&](int i) { return node->_sync_data_low_freq[i].DataName; },
+								[&](int i) { return node->_sync_data_low_freq[i].SyncType; });
+					}
+				}
+			}
+		}
+
+		// Decode SynchronizedArrays silently.
+		if (buf->get_position() + 1 <= rec_end) {
+			const uint8_t array_count = buf->get_u8();
+			for (uint8_t a = 0; a < array_count && buf->get_position() < rec_end; a++) {
+				const StringName arr_name(buf->get_string());
+				Ref<SynchronizedArray> target_arr;
+				for (int i = 0; i < node->_sync_arrays.size(); i++) {
+					if (node->_sync_arrays[i].Name == arr_name) {
+						target_arr = node->_sync_arrays[i].ArrayRef;
+						break;
+					}
+				}
+				if (target_arr.is_valid()) {
+					target_arr->populate_silent_from_snapshot(buf);
+					entry.populated_arrays.push_back(target_arr);
+				} else if (buf->get_position() + 2 <= rec_end) {
+					const uint16_t skip_count = buf->get_u16();
+					for (uint16_t s = 0; s < skip_count && buf->get_position() < rec_end; s++) {
+						buf->get_var();
+					}
+				}
+			}
+		}
+
+		// Read SnapshotHook blobs for Pass 2d.
+		if (buf->get_position() + 1 <= rec_end) {
+			const uint8_t hook_count = buf->get_u8();
+			for (uint8_t h = 0; h < hook_count && buf->get_position() < rec_end; h++) {
+				const StringName hook_name(buf->get_string());
+				if (buf->get_position() + 4 > rec_end) {
+					break;
+				}
+				const uint32_t blob_len = buf->get_u32();
+				PackedByteArray blob;
+				if (blob_len > 0 && buf->get_position() + static_cast<int>(blob_len) <= rec_end) {
+					blob.resize(blob_len);
+					buf->get_data(blob.ptrw(), blob_len);
+					entry.hook_blobs.push_back({ hook_name, blob });
+				}
+			}
+		}
+
+		buf->seek(rec_end);
+		applied_nodes.push_back(std::move(entry));
+	}
+
+	// Pass 2a: Fire init_authority & PeerReady across all nodes.
+	for (const SnapshotApplyNode &entry : applied_nodes) {
+		CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id));
+		if (node == nullptr) {
+			continue;
+		}
+		if (entry.should_fire_init_authority) {
+			Array params;
+			params.append(entry.authority_id);
+			node->CallCallbacks(SNAME("init_authority"), params);
+		}
+		node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id));
+		if (node != nullptr && entry.should_emit_peer_ready) {
+			node->emit_signal(SNAME("PeerReady"), entry.authority_id);
+		}
+	}
+
+	// Pass 2b: Extrapolate linear movement and fire DataUpdatedCallbacks.
+	for (const SnapshotApplyNode &entry : applied_nodes) {
+		CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id));
+		if (node == nullptr) {
+			continue;
+		}
+		if (delta_since_sent > 0.0f) {
+			for (const StringName &lin_name : entry.linear_movement_names) {
+				node->_extrapolate_linear_movement_silent(lin_name, delta_since_sent);
+			}
+		}
+		for (const StringName &data_name : entry.updated_data_names) {
+			node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id));
+			if (node == nullptr) {
+				break;
+			}
+			node->_fire_data_updated_callbacks(data_name);
+		}
+	}
+
+	// Pass 2c: Emit SynchronizedArray Added events.
+	for (const SnapshotApplyNode &entry : applied_nodes) {
+		if (ObjectDB::get_instance(entry.node_obj_id) == nullptr) {
+			continue;
+		}
+		for (const Ref<SynchronizedArray> &arr : entry.populated_arrays) {
+			if (arr.is_valid()) {
+				arr->emit_all_added_after_snapshot();
+			}
+		}
+	}
+
+	// Pass 2d: Invoke custom SnapshotHook deserializers.
+	for (const SnapshotApplyNode &entry : applied_nodes) {
+		CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id));
+		if (node == nullptr) {
+			continue;
+		}
+		for (const HookBlob &hb : entry.hook_blobs) {
+			node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id));
+			if (node == nullptr) {
+				break;
+			}
+			for (int i = 0; i < node->_snapshot_hooks.size(); i++) {
+				if (node->_snapshot_hooks[i].Name == hb.name && node->_snapshot_hooks[i].DeserializeCallable.is_valid()) {
+					node->_snapshot_hooks[i].DeserializeCallable.call(hb.data);
+					break;
+				}
+			}
+		}
+	}
+
+	// Pass 2e: PostSnapshotSync callbacks.
+	for (const SnapshotApplyNode &entry : applied_nodes) {
+		if (CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id))) {
+			node->CallCallbacks(SNAME("PostSnapshotSync"), Array());
+		}
+	}
+
+	// Pass 2f: Drain any packets buffered per NetID before nodes bound.
+	for (const SnapshotApplyNode &entry : applied_nodes) {
+		if (CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(entry.node_obj_id))) {
+			_drain_buffered_packets(node);
+		}
+	}
 }
 
 void CompositeReplicationSystem::send_net_rpc(CompositeNode *p_node, uint8_t p_rpc_id, const Array &p_params,
@@ -1021,12 +1583,12 @@ void CompositeReplicationSystem::send_net_rpc(CompositeNode *p_node, uint8_t p_r
 	// Collect target peers.
 	LocalVector<int> targets;
 	if (p_target_peer_id > 0) {
-		if (_peer_states.has(p_target_peer_id)) {
+		if (_peer_states.has(p_target_peer_id) && !_staging_peers.has(p_target_peer_id)) {
 			targets.push_back(p_target_peer_id);
 		}
 	} else {
 		for (int pid : p_node->_ready_peers) {
-			if (pid == p_exclude_peer_id || !_peer_states.has(pid)) {
+			if (pid == p_exclude_peer_id || !_peer_states.has(pid) || _staging_peers.has(pid)) {
 				continue;
 			}
 			if (p_mode == MultiplayerPeer::TRANSFER_MODE_UNRELIABLE && p_node->_relevancy_mode == CompositeNode::RELEVANCY_SPATIAL) {
@@ -1261,12 +1823,12 @@ void CompositeReplicationSystem::send_sync_array_op(CompositeNode *p_node, uint8
 
 	LocalVector<int> targets;
 	if (p_target_peer_id > 0) {
-		if (_peer_states.has(p_target_peer_id)) {
+		if (_peer_states.has(p_target_peer_id) && !_staging_peers.has(p_target_peer_id)) {
 			targets.push_back(p_target_peer_id);
 		}
 	} else {
 		for (int pid : p_node->_ready_peers) {
-			if (_peer_states.has(pid)) {
+			if (_peer_states.has(pid) && !_staging_peers.has(pid)) {
 				targets.push_back(pid);
 			}
 		}
@@ -1318,26 +1880,15 @@ void CompositeReplicationSystem::_process_pending_calls(uint64_t p_now_ms) {
 }
 
 void CompositeReplicationSystem::_on_client_node_ready(CompositeNode *p_node, int p_peer_id) {
-	if (p_node == nullptr || !_peer_states.has(p_peer_id)) {
+	if (p_node == nullptr || !_peer_states.has(p_peer_id) || _staging_peers.has(p_peer_id)) {
 		return;
 	}
 	const bool already_ready = p_node->_ready_peers.has(p_peer_id);
 	p_node->_mark_peer_ready(p_peer_id);
 
-	_pending_announces_to_send[p_peer_id].push_back({
-			p_node->_composite_ID,
-			p_node->_initialized_authority_id,
-			p_node->_registered_path_key,
-	});
-
-	if (p_node->IsAuthority()) {
-		_flush_announces_for_peer(p_peer_id);
-		p_node->SynchronizeAllToSingleClient(p_peer_id);
-		if (!already_ready) {
-			p_node->emit_signal(SNAME("PeerReady"), p_peer_id);
-		}
-	} else {
-		_schedule_deferred_flush();
+	send_single_node_snapshot(p_node, p_peer_id);
+	if (p_node->IsAuthority() && !already_ready) {
+		p_node->emit_signal(SNAME("PeerReady"), p_peer_id);
 	}
 }
 
@@ -1409,7 +1960,30 @@ void CompositeReplicationSystem::_drain_buffered_packets(CompositeNode *p_node) 
 
 void CompositeReplicationSystem::on_packet_received(int p_from_peer_id, uint8_t p_packet_type, Ref<StreamPeerBuffer> &p_buf) {
 	GodotProfileFunction();
-	switch (static_cast<PacketType>(p_packet_type)) {
+	const PacketType ptype = static_cast<PacketType>(p_packet_type);
+	if (_client_awaiting_baseline_snapshot) {
+		if (ptype == PKT_WORLD_SNAPSHOT) {
+			_handle_world_snapshot(p_from_peer_id, p_buf);
+			return;
+		}
+		if (ptype == PKT_UNRELIABLE_BATCH || ptype == PKT_UNRELIABLE_RPC_BATCH) {
+			return;
+		}
+		if (ptype != PKT_RPC_ANSWER && ptype != PKT_CALL_AUTHORITY_ANSWER) {
+			BufferedPacket bp;
+			bp.packet_type = p_packet_type;
+			bp.from_peer_id = p_from_peer_id;
+			const int remaining = p_buf->get_available_bytes();
+			if (remaining > 0) {
+				bp.data.resize(remaining);
+				p_buf->get_data(bp.data.ptrw(), remaining);
+			}
+			_deferred_post_snapshot_packets.push_back(std::move(bp));
+			return;
+		}
+	}
+
+	switch (ptype) {
 		case PKT_RELIABLE_BATCH:
 			_handle_reliable_batch(p_from_peer_id, p_buf);
 			break;
@@ -1428,8 +2002,8 @@ void CompositeReplicationSystem::on_packet_received(int p_from_peer_id, uint8_t 
 		case PKT_RPC_ANSWER:
 			_handle_rpc_answer(p_from_peer_id, p_buf);
 			break;
-		case PKT_SNAPSHOT:
-			_handle_snapshot(p_from_peer_id, p_buf);
+		case PKT_WORLD_SNAPSHOT:
+			_handle_world_snapshot(p_from_peer_id, p_buf);
 			break;
 		case PKT_NODE_ANNOUNCE_BATCH:
 			_handle_node_announce_batch(p_from_peer_id, p_buf);
@@ -1758,48 +2332,65 @@ void CompositeReplicationSystem::_handle_rpc_answer(int p_from_peer_id, Ref<Stre
 	}
 }
 
-void CompositeReplicationSystem::_handle_snapshot(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf) {
-	if (p_buf->get_available_bytes() < 12) {
+void CompositeReplicationSystem::_handle_world_snapshot(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf) {
+	if (p_buf->get_available_bytes() < 5) {
 		return;
 	}
-	const uint32_t net_id = p_buf->get_u32();
-	const int32_t authority_id = p_buf->get_32();
-	const uint32_t version = p_buf->get_u32();
-	const String path_str = p_buf->get_string();
-	const StringName path_key(path_str);
-	const uint32_t uncompressed_size = p_buf->get_u32();
-	const uint32_t compressed_size = p_buf->get_u32();
-	PackedByteArray compressed;
-	if (compressed_size > 0 && static_cast<uint32_t>(p_buf->get_available_bytes()) >= compressed_size) {
-		compressed.resize(compressed_size);
-		p_buf->get_data(compressed.ptrw(), compressed_size);
-	}
-
-	CompositeNode *node = get_node_by_id(net_id);
-	if (node == nullptr && path_key != StringName()) {
-		if (HashMap<StringName, CompositeNode *>::Iterator it = _nodes_by_path.find(path_key)) {
-			node = it->value;
+	const int start_pos = p_buf->get_position();
+	const uint8_t is_full_baseline = p_buf->get_u8();
+	if (is_full_baseline != 0) {
+		if (p_buf->get_available_bytes() < 8) {
+			return;
 		}
-	}
-	if (node == nullptr) {
-		// Re-encode remaining body so it can be replayed once the node binds.
-		Ref<StreamPeerBuffer> replay;
-		replay.instantiate();
-		replay->put_32(authority_id);
-		replay->put_u32(version);
-		replay->put_string(path_str);
-		replay->put_u32(uncompressed_size);
-		replay->put_u32(compressed_size);
-		if (!compressed.is_empty()) {
-			replay->put_data(compressed.ptr(), compressed.size());
+		const uint32_t spawn_uncompressed_size = p_buf->get_u32();
+		const uint32_t spawn_compressed_size = p_buf->get_u32();
+		PackedByteArray spawn_table;
+		if (spawn_compressed_size > 0 && static_cast<uint32_t>(p_buf->get_available_bytes()) >= spawn_compressed_size) {
+			PackedByteArray spawn_compressed;
+			spawn_compressed.resize(spawn_compressed_size);
+			p_buf->get_data(spawn_compressed.ptrw(), spawn_compressed_size);
+			if (spawn_uncompressed_size > 0) {
+				spawn_table.resize(spawn_uncompressed_size);
+				const int res = Compression::decompress(spawn_table.ptrw(), spawn_uncompressed_size, spawn_compressed.ptr(), spawn_compressed_size, Compression::MODE_FASTLZ);
+				spawn_table.resize(res >= 0 ? res : 0);
+			}
 		}
-		replay->seek(0);
-		_buffer_packet_for_net_id(net_id, PKT_SNAPSHOT, p_from_peer_id, replay);
+		PackedByteArray snapshot_bytes;
+		if (p_buf->get_available_bytes() >= 4) {
+			const uint32_t snap_len = p_buf->get_u32();
+			if (snap_len > 0 && static_cast<uint32_t>(p_buf->get_available_bytes()) >= snap_len) {
+				snapshot_bytes.resize(snap_len);
+				p_buf->get_data(snapshot_bytes.ptrw(), snap_len);
+			}
+		}
+		_pending_late_join_spawn_table = spawn_table;
+		_pending_late_join_snapshot = snapshot_bytes;
+		_has_pending_late_join_bundle = true;
 		return;
 	}
 
-	_bind_client_node(node, net_id, authority_id);
-	node->_apply_snapshot_payload(version, compressed, uncompressed_size);
+	if (_client_awaiting_baseline_snapshot) {
+		p_buf->seek(start_pos);
+		BufferedPacket bp;
+		bp.packet_type = PKT_WORLD_SNAPSHOT;
+		bp.from_peer_id = p_from_peer_id;
+		const int remaining = p_buf->get_available_bytes();
+		if (remaining > 0) {
+			bp.data.resize(remaining);
+			p_buf->get_data(bp.data.ptrw(), remaining);
+		}
+		_deferred_post_snapshot_packets.push_back(std::move(bp));
+		return;
+	}
+
+	const uint32_t payload_len = p_buf->get_u32();
+	if (payload_len == 0 || static_cast<uint32_t>(p_buf->get_available_bytes()) < payload_len) {
+		return;
+	}
+	PackedByteArray payload;
+	payload.resize(payload_len);
+	p_buf->get_data(payload.ptrw(), payload_len);
+	_apply_nodes_snapshot_payload(payload);
 }
 
 void CompositeReplicationSystem::_handle_node_announce_batch(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf) {
@@ -1844,13 +2435,17 @@ void CompositeReplicationSystem::_handle_node_authority(int p_from_peer_id, Ref<
 }
 
 void CompositeReplicationSystem::_handle_node_ready_batch(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf) {
-	if (_cls == nullptr || !_cls->is_server() || p_buf->get_available_bytes() < 2) {
+	if (_cls == nullptr || !_cls->is_server() || _staging_peers.has(p_from_peer_id) || p_buf->get_available_bytes() < 2) {
 		return;
 	}
 	const uint16_t count = p_buf->get_u16();
+	LocalVector<CompositeNode *> resolved_nodes;
+	LocalVector<ObjectID> newly_ready_auth;
+	resolved_nodes.reserve(count);
+
 	for (uint16_t i = 0; i < count; i++) {
 		if (p_buf->get_available_bytes() < 4) {
-			return;
+			break;
 		}
 		const uint32_t known_net_id = p_buf->get_u32();
 		const StringName path_key(p_buf->get_string());
@@ -1866,7 +2461,12 @@ void CompositeReplicationSystem::_handle_node_ready_batch(int p_from_peer_id, Re
 		}
 
 		if (node != nullptr) {
-			_on_client_node_ready(node, p_from_peer_id);
+			const bool already_ready = node->_ready_peers.has(p_from_peer_id);
+			node->_mark_peer_ready(p_from_peer_id);
+			resolved_nodes.push_back(node);
+			if (node->IsAuthority() && !already_ready) {
+				newly_ready_auth.push_back(node->get_instance_id());
+			}
 		} else if (path_key != StringName()) {
 			LocalVector<int> &waiting = _pending_client_ready_by_path[path_key];
 			bool already = false;
@@ -1879,6 +2479,16 @@ void CompositeReplicationSystem::_handle_node_ready_batch(int p_from_peer_id, Re
 			if (!already) {
 				waiting.push_back(p_from_peer_id);
 			}
+		}
+	}
+
+	if (!resolved_nodes.is_empty()) {
+		resolved_nodes.sort_custom<NodeNetIDAscending>();
+		_send_batch_snapshot(resolved_nodes, p_from_peer_id);
+	}
+	for (const ObjectID &oid : newly_ready_auth) {
+		if (CompositeNode *node = Object::cast_to<CompositeNode>(ObjectDB::get_instance(oid))) {
+			node->emit_signal(SNAME("PeerReady"), p_from_peer_id);
 		}
 	}
 }

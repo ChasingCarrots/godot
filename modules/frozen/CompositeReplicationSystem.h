@@ -25,7 +25,6 @@ public:
 		PKT_RPC = 163,
 		PKT_RPC_EXPECT_ANSWER = 164,
 		PKT_RPC_ANSWER = 165,
-		PKT_SNAPSHOT = 166,
 		PKT_NODE_ANNOUNCE_BATCH = 167,
 		PKT_NODE_AUTHORITY = 168,
 		PKT_NODE_READY_BATCH = 169,
@@ -33,6 +32,7 @@ public:
 		PKT_CALL_AUTHORITY_ANSWER = 171,
 		PKT_AUTHORITY_SET_DATA = 172,
 		PKT_SYNC_ARRAY_OP = 173,
+		PKT_WORLD_SNAPSHOT = 174,
 	};
 
 	enum SyncArrayOp : uint8_t {
@@ -96,8 +96,15 @@ private:
 		HashSet<uint32_t> spatial_paused_nodes;
 	};
 	HashMap<int, PeerReplicationState> _peer_states;
+	HashSet<int> _staging_peers;
 
 	HashMap<int, CompositeNode *> _peer_viewers;
+
+	bool _client_awaiting_baseline_snapshot = false;
+	bool _has_pending_late_join_bundle = false;
+	PackedByteArray _pending_late_join_spawn_table;
+	PackedByteArray _pending_late_join_snapshot;
+	LocalVector<BufferedPacket> _deferred_post_snapshot_packets;
 
 	struct PendingAnswerCall {
 		uint16_t call_id = 0;
@@ -169,7 +176,7 @@ private:
 	void _handle_unreliable_rpc_batch(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_rpc(int p_from_peer_id, bool p_expect_answer, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_rpc_answer(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
-	void _handle_snapshot(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
+	void _handle_world_snapshot(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_node_announce_batch(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_node_authority(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_node_ready_batch(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
@@ -177,6 +184,10 @@ private:
 	void _handle_call_authority_answer(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_authority_set_data(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
 	void _handle_sync_array_op(int p_from_peer_id, Ref<StreamPeerBuffer> &p_buf);
+
+	PackedByteArray _build_nodes_snapshot_payload(const LocalVector<CompositeNode *> &p_nodes);
+	void _apply_nodes_snapshot_payload(const PackedByteArray &p_payload);
+	void _send_batch_snapshot(const LocalVector<CompositeNode *> &p_nodes, int p_peer_id);
 
 	void _send_rpc_answer(int p_to_peer_id, uint16_t p_call_id, CommunicationLine::ParamType p_answer_type, const Variant &p_answer);
 	void _send_rpc_answer_deferred(const Variant &p_answer, int p_to_peer_id, int p_call_id, int p_answer_type);
@@ -191,6 +202,16 @@ public:
 	static void set_singleton(CompositeReplicationSystem *p_sys) { _singleton = p_sys; }
 	static Dictionary get_stats();
 	static void set_peer_viewer(int p_peer_id, CompositeNode *p_viewer);
+	static void set_peer_staging(int p_peer_id, bool p_staging);
+	static bool is_peer_staging(int p_peer_id);
+	static PackedByteArray build_baseline_snapshot();
+	static void send_late_join_snapshot(int p_peer_id, const PackedByteArray &p_spawn_table, const PackedByteArray &p_baseline_snapshot);
+	static void begin_client_late_join();
+	static void cancel_client_late_join();
+	static bool has_pending_late_join_bundle();
+	static Dictionary take_pending_late_join_bundle();
+	static void apply_baseline_snapshot(const PackedByteArray &p_snapshot_bytes);
+	static void flush_deferred_post_snapshot_packets();
 
 	void initialize(CommunicationLineSystem *p_cls);
 	void process(double p_delta);
@@ -210,7 +231,7 @@ public:
 	void unregister_periodic_node(CompositeNode *p_node);
 	void notify_viewer_controller_changed(CompositeNode *p_node, int p_old_peer_id, int p_new_peer_id);
 
-	void send_node_snapshot(CompositeNode *p_node, int p_peer_id, const PackedByteArray &p_compressed, uint32_t p_uncompressed_size);
+	void send_single_node_snapshot(CompositeNode *p_node, int p_peer_id);
 	void send_net_rpc(CompositeNode *p_node, uint8_t p_rpc_id, const Array &p_params, MultiplayerPeer::TransferMode p_mode, int p_target_peer_id, int p_exclude_peer_id);
 	Ref<FutureValue> send_net_rpc_expect_answer(CompositeNode *p_node, uint8_t p_rpc_id, const Array &p_params, CommunicationLine::ParamType p_answer_type, int p_target_peer_id);
 	Ref<FutureValue> send_call_authority_func(CompositeNode *p_node, const StringName &p_func_name, const Array &p_params, bool p_expect_answer);

@@ -406,6 +406,8 @@ void CompositeNode::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("AddDataToSumDefinition", "sumDataName", "componentDataName", "initialValue"),
 			&CompositeNode::AddDataToSumDefinition);
 	ClassDB::bind_method(D_METHOD("CreateSynchronizedArray", "variableName"), &CompositeNode::CreateSynchronizedArray);
+	ClassDB::bind_method(D_METHOD("RegisterSnapshotHook", "hook_name", "serialize_callable", "deserialize_callable"), &CompositeNode::RegisterSnapshotHook);
+	ClassDB::bind_method(D_METHOD("UnregisterSnapshotHook", "hook_name"), &CompositeNode::UnregisterSnapshotHook);
 
 	ClassDB::bind_method(D_METHOD("get_data_value_debug_string", "dataName"), &CompositeNode::get_data_value_debug_string);
 	ClassDB::bind_method(D_METHOD("get_callback_debug_string", "callbackName"), &CompositeNode::get_callback_debug_string);
@@ -896,6 +898,55 @@ void CompositeNode::_updateDataWithLinearMovement(StringName dataName, StringNam
 	}
 }
 
+void CompositeNode::_extrapolate_linear_movement_silent(const StringName &p_data_name, float p_delta) {
+	const StringName *velocity_name = _linear_movement_with_velocity.getptr(p_data_name);
+	if (velocity_name == nullptr) {
+		return;
+	}
+	DataValue *data_value = _data.getptr(p_data_name);
+	DataValue *movement_data_value = _data.getptr(*velocity_name);
+	if (data_value == nullptr || movement_data_value == nullptr) {
+		return;
+	}
+	switch (movement_data_value->Value.get_type()) {
+		case Variant::FLOAT:
+			data_value->Value = (float)data_value->Value + p_delta * (float)movement_data_value->Value;
+			break;
+		case Variant::VECTOR3:
+			data_value->Value = (Vector3)data_value->Value + p_delta * (Vector3)movement_data_value->Value;
+			break;
+		case Variant::VECTOR2:
+			data_value->Value = (Vector2)data_value->Value + p_delta * (Vector2)movement_data_value->Value;
+			break;
+		default:
+			break;
+	}
+}
+
+void CompositeNode::_fire_data_updated_callbacks(const StringName &p_data_name) {
+	DataValue *data_value = _data.getptr(p_data_name);
+	if (data_value == nullptr) {
+		return;
+	}
+	Vector<Callable> callbacks_snapshot = data_value->DataUpdatedCallbacks;
+	const Variant callback_val = data_value->Value;
+	for (int i = 0; i < callbacks_snapshot.size(); i++) {
+		callbacks_snapshot[i].call(callback_val);
+	}
+	data_value = _data.getptr(p_data_name);
+	if (data_value != nullptr) {
+		Vector<StringName> sums_snapshot = data_value->PartOfSums;
+		const Variant sum_val = data_value->Value;
+		for (const StringName &sum_data_name : sums_snapshot) {
+			DataSumSettings *sum_settings = _sums.getptr(sum_data_name);
+			if (sum_settings == nullptr) {
+				continue;
+			}
+			update_sum_component(*sum_settings, p_data_name, sum_val);
+		}
+	}
+}
+
 void CompositeNode::_authoritySetDataRPC(int from_peer_id, int dataID, Variant value) {
 	if (dataID < 0 || dataID >= _sync_data_on_change_sorting.size()) {
 		return;
@@ -998,59 +1049,8 @@ Ref<FutureValue> CompositeNode::CallNetRPCOnPeerExpectAnswer(const StringName &r
 
 void CompositeNode::SynchronizeAllToSingleClient(int client_multiplayer_id) {
 	GodotProfileFunction();
-	const bool has_sync_props = !_sync_data_on_change_sorting.is_empty() || !_sync_data_high_freq.is_empty() || !_sync_data_low_freq.is_empty();
-	if (has_sync_props) {
-		_send_buffer.clear();
-		int offset = 0;
-
-		offset += _encodeDataToPackage(GameTime(), _send_buffer, offset, DataSynchronizationType::Float);
-
-		// Encode presence bitmask + present values for each section.
-		auto encode_section = [&](const auto &getter_count, const auto &getter_name, const auto &getter_type) {
-			const int count = getter_count();
-			const int mask_bytes = (count + 7) / 8;
-			const int mask_start = offset;
-			for (int b = 0; b < mask_bytes; b++) {
-				_send_buffer.append(0);
-			}
-			offset += mask_bytes;
-			for (int i = 0; i < count; i++) {
-				const StringName name = getter_name(i);
-				const DataValue *dv = _data.getptr(name);
-				if (dv != nullptr && dv->Value.get_type() != Variant::NIL) {
-					const int byte_idx = mask_start + (i / 8);
-					_send_buffer.set(byte_idx, _send_buffer[byte_idx] | static_cast<uint8_t>(1 << (i % 8)));
-					offset += _encodeDataToPackage(dv->Value, _send_buffer, offset, getter_type(i));
-				}
-			}
-		};
-
-		encode_section(
-				[&]() { return _sync_data_on_change_sorting.size(); },
-				[&](int i) { return _sync_data_on_change_sorting[i]; },
-				[&](int i) { return _sync_data_on_change.getptr(_sync_data_on_change_sorting[i])->SyncType; });
-		encode_section(
-				[&]() { return _sync_data_high_freq.size(); },
-				[&](int i) { return _sync_data_high_freq[i].DataName; },
-				[&](int i) { return _sync_data_high_freq[i].SyncType; });
-		encode_section(
-				[&]() { return _sync_data_low_freq.size(); },
-				[&](int i) { return _sync_data_low_freq[i].DataName; },
-				[&](int i) { return _sync_data_low_freq[i].SyncType; });
-
-		const uint32_t size_uncompressed = static_cast<uint32_t>(_send_buffer.size());
-		PackedByteArray compressed;
-		if (size_uncompressed > 0) {
-			const Compression::Mode mode = Compression::MODE_FASTLZ;
-			compressed.resize(Compression::get_max_compressed_buffer_size(size_uncompressed, mode));
-			int result = Compression::compress(compressed.ptrw(), _send_buffer.ptr(), size_uncompressed, mode);
-			result = result >= 0 ? result : 0;
-			compressed.resize(result);
-		}
-
-		if (CompositeReplicationSystem *rep = CompositeReplicationSystem::get_singleton()) {
-			rep->send_node_snapshot(this, client_multiplayer_id, compressed, size_uncompressed);
-		}
+	if (CompositeReplicationSystem *rep = CompositeReplicationSystem::get_singleton()) {
+		rep->send_single_node_snapshot(this, client_multiplayer_id);
 	}
 
 	Array callback_params;
@@ -1058,81 +1058,84 @@ void CompositeNode::SynchronizeAllToSingleClient(int client_multiplayer_id) {
 	CallCallbacks("SynchronizeAllToSingleClient", callback_params);
 }
 
-void CompositeNode::_apply_snapshot_payload(uint32_t p_snapshot_version, const PackedByteArray &p_compressed, uint32_t p_uncompressed_size) {
+void CompositeNode::_serialize_snapshot_to_buffer(Ref<StreamPeerBuffer> &p_buf) const {
 	GodotProfileFunction();
-	if (p_uncompressed_size == 0) {
-		return;
-	}
-	PackedByteArray dataPackage;
-	const Compression::Mode mode = Compression::MODE_FASTLZ;
-	dataPackage.resize(p_uncompressed_size);
-	int result = Compression::decompress(dataPackage.ptrw(), p_uncompressed_size, p_compressed.ptr(), p_compressed.size(), mode);
-	if (result < 4) {
-		print_error(vformat("CompositeNode::_apply_snapshot_payload failed to decompress snapshot for '%s'.", get_name()));
-		return;
-	}
-	dataPackage.resize(result);
+	p_buf->put_u32(_composite_ID);
+	p_buf->put_32(_initialized_authority_id);
+	p_buf->put_u32(_reliable_version);
+	p_buf->put_string(String(_registered_path_key));
 
-	_temp_stringnames.clear();
-	const float delta_since_sent = GameTime() - decode_float(dataPackage.ptr());
-	int offset = 4;
-
-	auto decode_section = [&](int count, bool check_version, const auto &getter_name, const auto &getter_type) {
+	PackedByteArray data_bytes;
+	int offset = 0;
+	auto encode_section = [&](int count, const auto &getter_name, const auto &getter_type) {
 		const int mask_bytes = (count + 7) / 8;
-		if (offset + mask_bytes > dataPackage.size()) {
-			return;
-		}
+		data_bytes.resize(offset + 2 + mask_bytes);
+		encode_uint16(static_cast<uint16_t>(count), data_bytes.ptrw() + offset);
+		offset += 2;
 		const int mask_start = offset;
+		if (mask_bytes > 0) {
+			memset(data_bytes.ptrw() + mask_start, 0, mask_bytes);
+		}
 		offset += mask_bytes;
 		for (int i = 0; i < count; i++) {
-			const uint8_t mask_byte = dataPackage[mask_start + (i / 8)];
-			if ((mask_byte & (1 << (i % 8))) == 0) {
-				continue;
-			}
 			const StringName name = getter_name(i);
-			const DataSynchronizationType dtype = getter_type(i);
-			const int val_size = _get_encoded_size(dtype);
-			if (offset + val_size > dataPackage.size()) {
-				return;
-			}
-			if (check_version) {
-				if (static_cast<uint32_t>(i) < _on_change_recv_version.size() && _on_change_recv_version[i] > p_snapshot_version) {
-					offset += val_size;
-					continue;
-				}
-				if (static_cast<uint32_t>(i) >= _on_change_recv_version.size()) {
-					_on_change_recv_version.resize_initialized(i + 1);
-				}
-				_on_change_recv_version[i] = p_snapshot_version;
-			}
-			const bool skipCallbacks = (delta_since_sent > 0.0f) && _linear_movement_with_velocity.has(name);
-			offset += _setDataFromPackage(name, dataPackage, offset, dtype, skipCallbacks);
-			if (skipCallbacks) {
-				_temp_stringnames.append(name);
+			const DataValue *dv = _data.getptr(name);
+			if (dv != nullptr && dv->Value.get_type() != Variant::NIL) {
+				const int byte_idx = mask_start + (i / 8);
+				data_bytes.set(byte_idx, data_bytes[byte_idx] | static_cast<uint8_t>(1 << (i % 8)));
+				offset += _encodeDataToPackage(dv->Value, data_bytes, offset, getter_type(i));
 			}
 		}
 	};
 
-	decode_section(
-			_sync_data_on_change_sorting.size(), true,
+	encode_section(
+			_sync_data_on_change_sorting.size(),
 			[&](int i) { return _sync_data_on_change_sorting[i]; },
 			[&](int i) { return _sync_data_on_change.getptr(_sync_data_on_change_sorting[i])->SyncType; });
-	decode_section(
-			_sync_data_high_freq.size(), false,
+	encode_section(
+			_sync_data_high_freq.size(),
 			[&](int i) { return _sync_data_high_freq[i].DataName; },
 			[&](int i) { return _sync_data_high_freq[i].SyncType; });
-	decode_section(
-			_sync_data_low_freq.size(), false,
+	encode_section(
+			_sync_data_low_freq.size(),
 			[&](int i) { return _sync_data_low_freq[i].DataName; },
 			[&](int i) { return _sync_data_low_freq[i].SyncType; });
 
-	if (delta_since_sent > 0.0f) {
-		for (const StringName &dataWithLinearMovement : _temp_stringnames) {
-			const StringName *velocity_data_name = _linear_movement_with_velocity.getptr(dataWithLinearMovement);
-			if (velocity_data_name != nullptr) {
-				_updateDataWithLinearMovement(dataWithLinearMovement, *velocity_data_name, delta_since_sent);
+	p_buf->put_u32(static_cast<uint32_t>(data_bytes.size()));
+	if (!data_bytes.is_empty()) {
+		p_buf->put_data(data_bytes.ptr(), data_bytes.size());
+	}
+
+	p_buf->put_u8(static_cast<uint8_t>(MIN(_sync_arrays.size(), 255)));
+	for (int i = 0; i < MIN(_sync_arrays.size(), 255); i++) {
+		p_buf->put_string(String(_sync_arrays[i].Name));
+		if (_sync_arrays[i].ArrayRef.is_valid()) {
+			_sync_arrays[i].ArrayRef->serialize_snapshot_contents(p_buf);
+		} else {
+			p_buf->put_u16(0);
+		}
+	}
+
+	LocalVector<Pair<StringName, PackedByteArray>> hook_blobs;
+	for (int i = 0; i < _snapshot_hooks.size(); i++) {
+		const SnapshotHook &hook = _snapshot_hooks[i];
+		if (!hook.SerializeCallable.is_valid()) {
+			continue;
+		}
+		const Variant res = hook.SerializeCallable.call();
+		if (res.get_type() == Variant::PACKED_BYTE_ARRAY) {
+			const PackedByteArray blob = res;
+			if (!blob.is_empty()) {
+				hook_blobs.push_back({ hook.Name, blob });
 			}
 		}
+	}
+	const uint8_t hook_count = static_cast<uint8_t>(MIN(hook_blobs.size(), static_cast<uint32_t>(255)));
+	p_buf->put_u8(hook_count);
+	for (uint8_t i = 0; i < hook_count; i++) {
+		p_buf->put_string(String(hook_blobs[i].first));
+		p_buf->put_u32(static_cast<uint32_t>(hook_blobs[i].second.size()));
+		p_buf->put_data(hook_blobs[i].second.ptr(), hook_blobs[i].second.size());
 	}
 }
 
@@ -1688,4 +1691,26 @@ Ref<SynchronizedArray> CompositeNode::CreateSynchronizedArray(StringName variabl
 		_sync_arrays[i].ArrayRef->_array_id = static_cast<uint8_t>(i);
 	}
 	return arr;
+}
+
+void CompositeNode::RegisterSnapshotHook(const StringName &hook_name, Callable serialize_callable, Callable deserialize_callable) {
+	for (int i = 0; i < _snapshot_hooks.size(); i++) {
+		if (_snapshot_hooks[i].Name == hook_name) {
+			_snapshot_hooks.write[i].SerializeCallable = serialize_callable;
+			_snapshot_hooks.write[i].DeserializeCallable = deserialize_callable;
+			return;
+		}
+	}
+	ERR_FAIL_COND_MSG(_snapshot_hooks.size() >= 255, "CompositeNode::RegisterSnapshotHook: max 255 hooks per CompositeNode.");
+	_snapshot_hooks.push_back({ hook_name, serialize_callable, deserialize_callable });
+	_snapshot_hooks.sort_custom<SnapshotHookComparator>();
+}
+
+void CompositeNode::UnregisterSnapshotHook(const StringName &hook_name) {
+	for (int i = 0; i < _snapshot_hooks.size(); i++) {
+		if (_snapshot_hooks[i].Name == hook_name) {
+			_snapshot_hooks.remove_at(i);
+			return;
+		}
+	}
 }

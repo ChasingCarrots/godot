@@ -123,6 +123,11 @@ protected:
 		StringName Name;
 		Ref<SynchronizedArray> ArrayRef;
 	};
+	struct SnapshotHook {
+		StringName Name;
+		Callable SerializeCallable;
+		Callable DeserializeCallable;
+	};
 
 	struct DataSynchronizationSettingsComparator {
 		bool operator()(const DataSynchronizationSettings &a, const DataSynchronizationSettings &b) const {
@@ -136,6 +141,11 @@ protected:
 	};
 	struct SyncArrayEntryComparator {
 		bool operator()(const SyncArrayEntry &a, const SyncArrayEntry &b) const {
+			return static_cast<String>(a.Name) < static_cast<String>(b.Name);
+		}
+	};
+	struct SnapshotHookComparator {
+		bool operator()(const SnapshotHook &a, const SnapshotHook &b) const {
 			return static_cast<String>(a.Name) < static_cast<String>(b.Name);
 		}
 	};
@@ -161,6 +171,7 @@ protected:
 
 	Vector<NetRPCDefinition> _net_rpcs;
 	Vector<SyncArrayEntry> _sync_arrays;
+	Vector<SnapshotHook> _snapshot_hooks;
 
 	static Vector<CompositeNode *> _all_composite_nodes;
 	static constexpr uint32_t INVALID_ID = 0;
@@ -174,7 +185,9 @@ protected:
 	void init_authority(int authority_player_id);
 	void _mark_all_existing_data_dirty();
 
-	void _apply_snapshot_payload(uint32_t p_snapshot_version, const PackedByteArray &p_compressed, uint32_t p_uncompressed_size);
+	void _serialize_snapshot_to_buffer(Ref<StreamPeerBuffer> &p_buf) const;
+	void _fire_data_updated_callbacks(const StringName &p_data_name);
+	void _extrapolate_linear_movement_silent(const StringName &p_data_name, float p_delta);
 	int _setDataFromPackage(StringName dataName, const PackedByteArray &dataPackage, int offset, DataSynchronizationType data_type, bool skipCallbacks = false);
 	static int _get_encoded_size(DataSynchronizationType data_type);
 	static int _encodeDataToPackage(Variant value, PackedByteArray &dataPackage, int offset, DataSynchronizationType data_type);
@@ -276,6 +289,8 @@ public:
 	void AddDataToSumDefinition(StringName sumDataName, StringName componentDataName, float initialValue);
 
 	Ref<SynchronizedArray> CreateSynchronizedArray(StringName variableName);
+	void RegisterSnapshotHook(const StringName &hook_name, Callable serialize_callable, Callable deserialize_callable);
+	void UnregisterSnapshotHook(const StringName &hook_name);
 
 	void set_relevancy_mode(RelevancyMode p_mode) { _relevancy_mode = p_mode; }
 	RelevancyMode get_relevancy_mode() const { return _relevancy_mode; }

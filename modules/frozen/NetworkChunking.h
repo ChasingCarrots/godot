@@ -11,7 +11,7 @@
 #include <unordered_map>
 
 constexpr int SLICE_SIZE = 1024;
-constexpr int MAX_SLICES_PER_CHUNK = 256;
+constexpr int MAX_SLICES_PER_CHUNK = 1024;
 constexpr int MAX_CHUNK_SIZE = SLICE_SIZE * MAX_SLICES_PER_CHUNK;
 constexpr uint64_t CHUNK_LIFE_TIME_MS = 20000;
 constexpr int CHUNK_PACING_THRESHOLD_SLICES = 16;

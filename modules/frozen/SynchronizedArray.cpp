@@ -113,6 +113,34 @@ void SynchronizedArray::emit_element_changed(ElementChangeType change_type, Vari
 	emit_signal("ElementChanged", (int)change_type, value, index);
 }
 
+void SynchronizedArray::serialize_snapshot_contents(Ref<StreamPeerBuffer> &p_buf) const {
+	const uint16_t count = static_cast<uint16_t>(MIN(_array.size(), 65535));
+	p_buf->put_u16(count);
+	for (uint16_t i = 0; i < count; i++) {
+		p_buf->put_var(_array[i]);
+	}
+}
+
+void SynchronizedArray::populate_silent_from_snapshot(Ref<StreamPeerBuffer> &p_buf) {
+	if (p_buf->get_available_bytes() < 2) {
+		return;
+	}
+	const uint16_t count = p_buf->get_u16();
+	_array.clear();
+	for (uint16_t i = 0; i < count; i++) {
+		if (p_buf->get_available_bytes() <= 0) {
+			break;
+		}
+		_array.append(p_buf->get_var());
+	}
+}
+
+void SynchronizedArray::emit_all_added_after_snapshot() {
+	for (int i = 0; i < _array.size(); i++) {
+		emit_element_changed(Added, _array[i], i);
+	}
+}
+
 void SynchronizedArray::remote_sync_all(int sender_id, int number_of_elements, PackedByteArray elements_buffer, int uncompressed_size) {
 	GodotProfileFunction();
 	if (uncompressed_size > 0) {
