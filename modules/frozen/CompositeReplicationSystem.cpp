@@ -752,6 +752,13 @@ void CompositeReplicationSystem::_flush_reliable_batches() {
 	}
 }
 
+static Vector3 _get_relevancy_world_position(CompositeNode *p_node) {
+	if (Node3D *pos_node = p_node->get_relevancy_position_node(); pos_node != nullptr && pos_node->is_inside_tree()) {
+		return pos_node->get_global_position();
+	}
+	return p_node->get_global_position();
+}
+
 CompositeReplicationSystem::RelevancyTier CompositeReplicationSystem::_evaluate_relevancy(CompositeNode *p_node, int p_peer_id, bool &r_just_entered) {
 	r_just_entered = false;
 	if (p_node->_relevancy_mode == CompositeNode::RELEVANCY_ALWAYS) {
@@ -768,8 +775,32 @@ CompositeReplicationSystem::RelevancyTier CompositeReplicationSystem::_evaluate_
 	PeerReplicationState *pstate = _peer_states.getptr(p_peer_id);
 	const bool was_paused = (pstate != nullptr) && pstate->spatial_paused_nodes.has(p_node->_composite_ID);
 
+	CompositeNode *target = p_node;
+	for (int hop = 0; hop < 4; hop++) {
+		const Variant owner_var = target->GetData(SNAME("OwnerID"));
+		if (owner_var.get_type() == Variant::NIL) {
+			break;
+		}
+		const uint32_t owner_id = static_cast<uint32_t>(static_cast<int64_t>(owner_var));
+		if (owner_id == CompositeNode::INVALID_ID) {
+			break;
+		}
+		if (owner_id == viewer->_composite_ID) {
+			if (was_paused && pstate != nullptr) {
+				pstate->spatial_paused_nodes.erase(p_node->_composite_ID);
+				r_just_entered = true;
+			}
+			return TIER_FULL;
+		}
+		CompositeNode *owner_node = get_node_by_id(owner_id);
+		if (owner_node == nullptr || !owner_node->is_inside_tree() || owner_node == target) {
+			break;
+		}
+		target = owner_node;
+	}
+
 	const Variant viewer_area = viewer->GetData(SNAME("InsidePhysicsAreaID"));
-	const Variant node_area = p_node->GetData(SNAME("InsidePhysicsAreaID"));
+	const Variant node_area = target->GetData(SNAME("InsidePhysicsAreaID"));
 	if (viewer_area.get_type() != Variant::NIL && node_area.get_type() != Variant::NIL) {
 		const int va = static_cast<int>(viewer_area);
 		const int na = static_cast<int>(node_area);
@@ -782,7 +813,7 @@ CompositeReplicationSystem::RelevancyTier CompositeReplicationSystem::_evaluate_
 		}
 	}
 
-	const float dist_sq = viewer->get_global_position().distance_squared_to(p_node->get_global_position());
+	const float dist_sq = _get_relevancy_world_position(viewer).distance_squared_to(_get_relevancy_world_position(target));
 	const float full_sq = p_node->_relevancy_full_rate_radius * p_node->_relevancy_full_rate_radius;
 	const float low_sq = p_node->_relevancy_low_rate_radius * p_node->_relevancy_low_rate_radius;
 

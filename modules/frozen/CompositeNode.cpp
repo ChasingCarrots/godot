@@ -343,6 +343,9 @@ void CompositeNode::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "relevancy_low_rate_radius"),
 			"set_relevancy_low_rate_radius", "get_relevancy_low_rate_radius");
 
+	ClassDB::bind_method(D_METHOD("set_relevancy_position_node", "node"), &CompositeNode::set_relevancy_position_node);
+	ClassDB::bind_method(D_METHOD("get_relevancy_position_node"), &CompositeNode::get_relevancy_position_node);
+
 	ClassDB::bind_static_method("CompositeNode", D_METHOD("SetGameTimeServerOffset", "offset"),
 			&CompositeNode::SetGameTimeServerOffset);
 	ClassDB::bind_static_method("CompositeNode", D_METHOD("GetCompositeNodeInParents", "node"),

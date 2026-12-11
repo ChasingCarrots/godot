@@ -83,6 +83,7 @@ protected:
 	RelevancyMode _relevancy_mode = RELEVANCY_ALWAYS;
 	float _relevancy_full_rate_radius = 60.0f;
 	float _relevancy_low_rate_radius = 200.0f;
+	SafeObjectPointer<Node3D> _relevancy_position_node;
 
 	uint32_t _reliable_version = 0;
 	LocalVector<uint32_t> _on_change_recv_version;
@@ -298,6 +299,8 @@ public:
 	float get_relevancy_full_rate_radius() const { return _relevancy_full_rate_radius; }
 	void set_relevancy_low_rate_radius(float p_radius) { _relevancy_low_rate_radius = MAX(0.0f, p_radius); }
 	float get_relevancy_low_rate_radius() const { return _relevancy_low_rate_radius; }
+	void set_relevancy_position_node(Node3D *p_node) { _relevancy_position_node.set(p_node); }
+	Node3D *get_relevancy_position_node() { return _relevancy_position_node.get(); }
 
 	[[nodiscard]] NodePath get_parent_composite_node() const { return ParentCompositeNode; }
 	void set_parent_composite_node(NodePath parent_composite_node_path) { ParentCompositeNode = parent_composite_node_path; }
