@@ -133,11 +133,18 @@ public:
 
 		Vector2Type,
 		Vector3Type,
+		QuaternionType,
 
 		Bytes,
 		StringType,
 		VariantType
 	};
+
+	static uint64_t pack_quaternion_6(const Quaternion &p_q);
+	static void encode_quaternion_6(const Quaternion &p_q, uint8_t *r_dst);
+	static Quaternion decode_quaternion_6(const uint8_t *p_src);
+	static void write_param_to_buffer(StreamPeerBuffer *p_buf, ParamType p_type, const Variant &p_val);
+	static Variant read_param_from_buffer(StreamPeerBuffer *p_buf, ParamType p_type);
 
 protected:
 	// Required entry point that the API calls to bind our class to Godot.

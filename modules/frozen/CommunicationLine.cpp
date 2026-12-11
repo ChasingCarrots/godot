@@ -37,6 +37,7 @@ void CommunicationLine::_bind_methods() {
 	BIND_ENUM_CONSTANT(Double);
 	BIND_ENUM_CONSTANT(Vector2Type);
 	BIND_ENUM_CONSTANT(Vector3Type);
+	BIND_ENUM_CONSTANT(QuaternionType);
 	BIND_ENUM_CONSTANT(Bytes);
 	BIND_ENUM_CONSTANT(StringType);
 	BIND_ENUM_CONSTANT(VariantType);
@@ -184,7 +185,86 @@ void CommunicationLine::update_own_communication_state(CommunicationState state)
 	emit_signal("CommunicationStateChanged", state);
 }
 
-Variant get_value_from_buffer(StreamPeerBuffer * packet, CommunicationLine::ParamType parameter_type) {
+uint64_t CommunicationLine::pack_quaternion_6(const Quaternion &p_q) {
+	Quaternion q = p_q;
+	const float len_sq = q.length_squared();
+	if (len_sq < 1e-12f) {
+		q = Quaternion(0.0f, 0.0f, 0.0f, 1.0f);
+	} else {
+		q /= Math::sqrt(len_sq);
+	}
+
+	float c[4] = { q.x, q.y, q.z, q.w };
+	uint8_t largest_idx = 0;
+	float largest_abs = Math::abs(c[0]);
+	for (uint8_t i = 1; i < 4; i++) {
+		const float a = Math::abs(c[i]);
+		if (a > largest_abs) {
+			largest_abs = a;
+			largest_idx = i;
+		}
+	}
+	if (c[largest_idx] < 0.0f) {
+		for (int i = 0; i < 4; i++) {
+			c[i] = -c[i];
+		}
+	}
+
+	constexpr float INV_SQRT2 = 0.7071067811865475f;
+	constexpr float SCALE = 16383.0f / INV_SQRT2;
+	uint32_t u[3] = { 0, 0, 0 };
+	int out_i = 0;
+	for (uint8_t i = 0; i < 4; i++) {
+		if (i == largest_idx) {
+			continue;
+		}
+		const int32_t s = CLAMP(static_cast<int32_t>(Math::round(c[i] * SCALE)), -16383, 16383);
+		u[out_i++] = static_cast<uint32_t>(s + 16383) & 0x7FFFU;
+	}
+
+	return (static_cast<uint64_t>(largest_idx & 0x3U) << 45) |
+			(static_cast<uint64_t>(u[0]) << 30) |
+			(static_cast<uint64_t>(u[1]) << 15) |
+			static_cast<uint64_t>(u[2]);
+}
+
+void CommunicationLine::encode_quaternion_6(const Quaternion &p_q, uint8_t *r_dst) {
+	const uint64_t packed = pack_quaternion_6(p_q);
+	for (int i = 0; i < 6; i++) {
+		r_dst[i] = static_cast<uint8_t>((packed >> (8 * i)) & 0xFFU);
+	}
+}
+
+Quaternion CommunicationLine::decode_quaternion_6(const uint8_t *p_src) {
+	uint64_t packed = 0;
+	for (int i = 0; i < 6; i++) {
+		packed |= static_cast<uint64_t>(p_src[i]) << (8 * i);
+	}
+	const uint8_t largest_idx = static_cast<uint8_t>((packed >> 45) & 0x3U);
+	const uint32_t u[3] = {
+		static_cast<uint32_t>((packed >> 30) & 0x7FFFU),
+		static_cast<uint32_t>((packed >> 15) & 0x7FFFU),
+		static_cast<uint32_t>(packed & 0x7FFFU),
+	};
+
+	constexpr float INV_SQRT2 = 0.7071067811865475f;
+	constexpr float INV_SCALE = INV_SQRT2 / 16383.0f;
+	float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	float sum_sq = 0.0f;
+	int in_i = 0;
+	for (uint8_t i = 0; i < 4; i++) {
+		if (i == largest_idx) {
+			continue;
+		}
+		const float v = static_cast<float>(static_cast<int32_t>(u[in_i++]) - 16383) * INV_SCALE;
+		c[i] = v;
+		sum_sq += v * v;
+	}
+	c[largest_idx] = Math::sqrt(MAX(0.0f, 1.0f - sum_sq));
+	return Quaternion(c[0], c[1], c[2], c[3]).normalized();
+}
+
+Variant CommunicationLine::read_param_from_buffer(StreamPeerBuffer *packet, CommunicationLine::ParamType parameter_type) {
 	GodotProfileFunction();
 	switch (parameter_type) {
 		case CommunicationLine::None: break;
@@ -212,12 +292,22 @@ Variant get_value_from_buffer(StreamPeerBuffer * packet, CommunicationLine::Para
 			v3.z = packet->get_float();
 			return v3;
 		}
+		case CommunicationLine::QuaternionType: {
+			uint8_t buf[6] = {};
+			packet->get_data(buf, 6);
+			return decode_quaternion_6(buf);
+		}
 		case CommunicationLine::Bytes: {
 			PackedByteArray ba;
-			uint32_t length = packet->get_u32();
-			ba.resize(length);
-			for (uint32_t i=0; i<length; i++) {
-				ba.set(i, packet->get_u8());
+			const uint32_t length = packet->get_u32();
+			const uint32_t available = static_cast<uint32_t>(MAX(0, packet->get_available_bytes()));
+			if (length > available) {
+				print_error(vformat("CommunicationLine: Bytes length (%d) exceeds available bytes (%d).", length, available));
+				return ba;
+			}
+			if (length > 0) {
+				ba.resize(length);
+				packet->get_data(ba.ptrw(), length);
 			}
 			return ba;
 		}
@@ -225,6 +315,80 @@ Variant get_value_from_buffer(StreamPeerBuffer * packet, CommunicationLine::Para
 		case CommunicationLine::VariantType: return packet->get_var();
 	}
 	return {};
+}
+
+void CommunicationLine::write_param_to_buffer(StreamPeerBuffer *p_buf, CommunicationLine::ParamType value_type, const Variant &value) {
+	switch (value_type) {
+		case U8:
+			p_buf->put_u8(value);
+			break;
+		case U16:
+			p_buf->put_u16(value);
+			break;
+		case U32:
+			p_buf->put_u32(value);
+			break;
+		case U64:
+			p_buf->put_u64(value);
+			break;
+		case S8:
+			p_buf->put_8(value);
+			break;
+		case S16:
+			p_buf->put_16(value);
+			break;
+		case S32:
+			p_buf->put_32(value);
+			break;
+		case S64:
+			p_buf->put_64(value);
+			break;
+		case HalfFloat:
+			p_buf->put_half(value);
+			break;
+		case Float:
+			p_buf->put_float(value);
+			break;
+		case Double:
+			p_buf->put_double(value);
+			break;
+		case Vector2Type: {
+			Vector2 v2 = value;
+			p_buf->put_float(v2.x);
+			p_buf->put_float(v2.y);
+		} break;
+		case Vector3Type: {
+			Vector3 v3 = value;
+			p_buf->put_float(v3.x);
+			p_buf->put_float(v3.y);
+			p_buf->put_float(v3.z);
+		} break;
+		case QuaternionType: {
+			uint8_t buf[6];
+			encode_quaternion_6(static_cast<Quaternion>(value), buf);
+			p_buf->put_data(buf, 6);
+		} break;
+		case Bytes: {
+			PackedByteArray ba = value;
+			constexpr int64_t max_byte_count = UINT32_MAX;
+			if (ba.size() > max_byte_count) {
+				print_error(vformat("CommunicationLine: Bytes array parameter is too large (%d bytes); maximum is %d.", ba.size(), max_byte_count));
+				return;
+			}
+			p_buf->put_u32(static_cast<uint32_t>(ba.size()));
+			if (!ba.is_empty()) {
+				p_buf->put_data(ba.ptr(), ba.size());
+			}
+		} break;
+		case StringType:
+			p_buf->put_string(value);
+			break;
+		case VariantType:
+			p_buf->put_var(value);
+			break;
+		default:
+			break;
+	}
 }
 void CommunicationLine::on_packet_received(CommunicationLinePacketTypes packet_type, int from_multiplayer_id, Ref<StreamPeerBuffer> &packet) {
 	GodotProfileFunction();
@@ -303,6 +467,7 @@ void CommunicationLine::on_packet_received(CommunicationLinePacketTypes packet_t
 				CommunicationLinePeer new_peer;
 				new_peer.set_multiplayer_id(from_multiplayer_id);
 				new_peer.set_communication_state(state);
+				new_peer.reset_peer_bits(bits);
 				_other_peers.push_back(new_peer);
 			}
 			// if we just learned about the peer, or its connection to us is newly
@@ -352,18 +517,18 @@ void CommunicationLine::on_packet_received(CommunicationLinePacketTypes packet_t
 				if (parameter_type == None) {
 					continue;
 				}
-				parameters.push_back(get_value_from_buffer(packet.ptr(), parameter_type));
+				parameters.push_back(read_param_from_buffer(packet.ptr(), parameter_type));
 			}
-			// the way callp expects the parameters is weird: it wants an array of pointers to variants
-			const Variant *args[10];
-			for (int param_i=0; param_i < parameters.size(); param_i++) {
+			LocalVector<const Variant *> args;
+			args.resize(parameters.size());
+			for (int param_i = 0; param_i < parameters.size(); param_i++) {
 				args[param_i] = &parameters.ptr()[param_i];
 			}
 			Variant return_value;
 			Callable::CallError call_error;
-			function.FunctionCallable.callp(args, parameters.size(), return_value, call_error);
+			function.FunctionCallable.callp(args.ptr(), parameters.size(), return_value, call_error);
 			if (call_error.error != Callable::CallError::CALL_OK) {
-				print_error(vformat("CommunicationLine::CallRemoteFunction %s call_error: %s", function.Name, Variant::get_callable_error_text(function.FunctionCallable, args, parameters.size(), call_error)));
+				print_error(vformat("CommunicationLine::CallRemoteFunction %s call_error: %s", function.Name, Variant::get_callable_error_text(function.FunctionCallable, args.ptr(), parameters.size(), call_error)));
 			}
 			// Always send the answer when one is expected - even if the call errored
 			// (return_value is then null). Otherwise the caller's pending call id would
@@ -401,7 +566,7 @@ void CommunicationLine::on_packet_received(CommunicationLinePacketTypes packet_t
 			}
 			Ref<CommunicationCallWithAnswer> call = _communication_calls_waiting_for_answer[call_index];
 			const CommunicationFunction& function = _communication_functions[call->FunctionIndex];
-			Variant return_value = get_value_from_buffer(packet.ptr(), function.ExpectedAnswer);
+			Variant return_value = read_param_from_buffer(packet.ptr(), function.ExpectedAnswer);
 			bool all_peers_answered = true;
 			for (auto& peer_answer : call->PeerAnswers) {
 				if (peer_answer.MultiplayerID == from_multiplayer_id) {
@@ -503,70 +668,7 @@ void CommunicationLine::add_function_definition(const StringName &function_name,
 }
 
 void CommunicationLine::fill_send_buffer_with_value(CommunicationLine::ParamType value_type, const Variant &value) {
-	switch (value_type) {
-		case U8:
-			_send_buffer.put_u8(value);
-			break;
-		case U16:
-			_send_buffer.put_u16(value);
-			break;
-		case U32:
-			_send_buffer.put_u32(value);
-			break;
-		case U64:
-			_send_buffer.put_u64(value);
-			break;
-		case S8:
-			_send_buffer.put_8(value);
-			break;
-		case S16:
-			_send_buffer.put_16(value);
-			break;
-		case S32:
-			_send_buffer.put_32(value);
-			break;
-		case S64:
-			_send_buffer.put_64(value);
-			break;
-		case HalfFloat:
-			_send_buffer.put_half(value);
-			break;
-		case Float:
-			_send_buffer.put_float(value);
-			break;
-		case Double:
-			_send_buffer.put_double(value);
-			break;
-		case Vector2Type: {
-			Vector2 v2 = value;
-			_send_buffer.put_float(v2.x);
-			_send_buffer.put_float(v2.y);
-		} break;
-		case Vector3Type: {
-			Vector3 v3 = value;
-			_send_buffer.put_float(v3.x);
-			_send_buffer.put_float(v3.y);
-			_send_buffer.put_float(v3.z);
-		} break;
-		case Bytes: {
-			PackedByteArray ba = value;
-			constexpr int64_t max_byte_count = UINT32_MAX; // the length is sent as a u32.
-			if (ba.size() > max_byte_count) {
-				print_error(vformat("CommunicationLine: Bytes array parameter is too large (%d bytes); maximum is %d.", ba.size(), max_byte_count));
-				return;
-			}
-			_send_buffer.put_u32(static_cast<uint32_t>(ba.size()));
-			_send_buffer.put_data(ba.ptr(), ba.size());
-		} break;
-		case StringType:
-			_send_buffer.put_string(value);
-			break;
-		case VariantType:
-			_send_buffer.put_var(value);
-			break;
-		default:
-			break;
-	}
+	write_param_to_buffer(&_send_buffer, value_type, value);
 }
 
 int CommunicationLine::fill_send_buffer_with_function_parameters(const StringName &function_name, const Array &parameters) {

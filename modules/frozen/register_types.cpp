@@ -2,6 +2,7 @@
 
 #include "CommunicationLine.h"
 #include "CommunicationLineSystem.h"
+#include "CompositeReplicationSystem.h"
 #include "FutureValue.h"
 #include "CompositeNode.h"
 #include "CompositeNodeValue.h"
@@ -22,6 +23,7 @@ void initialize_frozen_module(ModuleInitializationLevel p_level) {
 	}
 	ClassDB::register_class<CommunicationLineSystem>();
 	ClassDB::register_class<CommunicationLine>();
+	ClassDB::register_class<CompositeReplicationSystem>();
 	ClassDB::register_class<CommunicationCallWithAnswer>();
 	ClassDB::register_class<FutureValue>();
 	ClassDB::register_class<CompositeNode>();

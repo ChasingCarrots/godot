@@ -1,21 +1,22 @@
 #include "CommunicationLineSystem.h"
 
 #include "CommunicationLine.h"
+#include "CompositeReplicationSystem.h"
 
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/profiling/profiling.h"
-
-constexpr int COMMUNICATION_LINE_CHANNEL_RELIABLE = 1; //Documentation mentions that channel 0 works as 3 separate channels (https://docs.godotengine.org/en/stable/classes/class_multiplayerpeer.html#class-multiplayerpeer-property-transfer-channel)
-constexpr int COMMUNICATION_LINE_CHANNEL_UNRELIABLE = 2;
-constexpr int COMMUNICATION_LINE_CHANNEL_PING = 3;
-constexpr int COMMUNICATION_LINE_CHANNEL_CONTROL = 4;
 
 constexpr uint64_t PING_INTERVAL_MS = 1000; // how often we ping each connected peer
 constexpr uint64_t PEER_TIMEOUT_DEFAULT_MS = 60000; // no packet for this long -> peer is considered gone
 constexpr uint64_t CLOSE_GRACE_MS = 300; // time we keep polling after close_connection() so the disconnect packet flushes
 
 CommunicationLineSystem* CommunicationLineSystem::_global_coms = nullptr;
+
+void CommunicationLineSystem::set_global_communication_line_system(CommunicationLineSystem *system) {
+	_global_coms = system;
+	CompositeReplicationSystem::set_singleton(system ? system->_replicator : nullptr);
+}
 
 CommunicationLineSystem::CommunicationLineSystem() {
 	_receive_buffer.instantiate();
@@ -26,11 +27,21 @@ CommunicationLineSystem::CommunicationLineSystem() {
 	_chunk_receiver.instantiate();
 	_chunk_receiver->initialize(this);
 	_chunk_sender->initialize(this);
+	_replicator = memnew(CompositeReplicationSystem);
+	_replicator->initialize(this);
 	_peer_timeout_ms = PEER_TIMEOUT_DEFAULT_MS;
 }
 
 CommunicationLineSystem::~CommunicationLineSystem() {
 	_stop_poll_thread();
+	if (_global_coms == this) {
+		_global_coms = nullptr;
+		CompositeReplicationSystem::set_singleton(nullptr);
+	}
+	if (_replicator != nullptr) {
+		memdelete(_replicator);
+		_replicator = nullptr;
+	}
 }
 
 void CommunicationLineSystem::_bind_methods() {
@@ -118,8 +129,16 @@ void CommunicationLineSystem::_process(double p_time) {
 		_drain_network_events();
 	}
 
+	if (_chunk_sender.is_valid()) {
+		_chunk_sender->process();
+	}
+
 	if (_chunk_receiver.is_valid()) {
 		_chunk_receiver->process();
+	}
+
+	if (_replicator != nullptr) {
+		_replicator->process(p_time);
 	}
 
 	// Resolve any calls whose answer never arrived, so a lost answer can't leak its call id.
@@ -226,9 +245,8 @@ void CommunicationLineSystem::on_new_peer_connected(int multiplayer_id) {
 		// we send the new peer all the current communication lines, so they are up to speed!
 		_send_buffer->clear();
 		_send_buffer->put_u8(static_cast<uint8_t>(CommunicationLinePacketTypes::CreateMultipleLines));
-		// the line count is sent as a single byte; more than 255 lines would silently truncate.
-		DEV_ASSERT(_communication_lines.size() <= 255);
-		_send_buffer->put_u8(_communication_lines.size());
+		DEV_ASSERT(_communication_lines.size() <= UINT16_MAX);
+		_send_buffer->put_u16(static_cast<uint16_t>(_communication_lines.size()));
 		for (const auto &line : _communication_lines) {
 			_send_buffer->put_string(line->_string_id);
 			_send_buffer->put_u16(line->_int_id);
@@ -242,6 +260,10 @@ void CommunicationLineSystem::on_new_peer_connected(int multiplayer_id) {
 		line->new_peer_connected(multiplayer_id);
 	}
 
+	if (_replicator != nullptr) {
+		_replicator->on_peer_connected(multiplayer_id);
+	}
+
 	emit_signal(SNAME("peer_connected"), multiplayer_id);
 }
 
@@ -251,9 +273,19 @@ void CommunicationLineSystem::on_peer_disconnected(int multiplayer_id) {
 		_connected_peers.erase(multiplayer_id);
 	}
 	_net_sim.forget_peer(multiplayer_id);
+	if (_chunk_sender.is_valid()) {
+		_chunk_sender->forget_peer(multiplayer_id);
+	}
+	if (_chunk_receiver.is_valid()) {
+		_chunk_receiver->forget_peer(multiplayer_id);
+	}
 
 	for (auto &line : _communication_lines) {
 		line->peer_disconnected(multiplayer_id);
+	}
+
+	if (_replicator != nullptr) {
+		_replicator->on_peer_disconnected(multiplayer_id);
 	}
 
 	if (multiplayer_id == _server_id){
@@ -263,94 +295,92 @@ void CommunicationLineSystem::on_peer_disconnected(int multiplayer_id) {
 	}
 }
 
+void CommunicationLineSystem::_set_line_int_id(const Ref<CommunicationLine> &p_line, uint16_t p_new_id) {
+	if (p_line->_int_id != 0) {
+		if (HashMap<uint16_t, Ref<CommunicationLine>>::Iterator it = _lines_by_id.find(p_line->_int_id); it && it->value == p_line) {
+			_lines_by_id.erase(p_line->_int_id);
+		}
+	}
+	p_line->_int_id = p_new_id;
+	if (p_new_id != 0) {
+		_lines_by_id.insert(p_new_id, p_line);
+	}
+}
+
 void CommunicationLineSystem::on_packet_received(int from_multiplayer_id, const PackedByteArray &packet) {
 	GodotProfileFunction();
+	if (packet.is_empty()) {
+		return;
+	}
 	_receive_buffer->clear();
 	_receive_buffer->set_data_array(packet);
-	CommunicationLinePacketTypes packet_type = static_cast<CommunicationLinePacketTypes>(_receive_buffer->get_u8());
+	const uint8_t packet_type_byte = _receive_buffer->get_u8();
+	if (packet_type_byte >= static_cast<uint8_t>(CompositeReplicationSystem::PACKET_TYPE_MIN)) {
+		if (_replicator != nullptr) {
+			_replicator->on_packet_received(from_multiplayer_id, packet_type_byte, _receive_buffer);
+		}
+		return;
+	}
+	CommunicationLinePacketTypes packet_type = static_cast<CommunicationLinePacketTypes>(packet_type_byte);
 	switch (packet_type) {
 		case CommunicationLinePacketTypes::CreateSingleLine: {
 			StringName string_id = _receive_buffer->get_string();
 			uint16_t int_id = _receive_buffer->get_u16();
 			if (is_server()) {
-				// we are the server and another client created this communication line.
-				// that means we have to create it for us, assign it an id and send the
-				// creation message to all clients (including the sender, so that they get
-				// the id as well!)
-				for (auto& line : _communication_lines) {
-					if (line->_string_id == string_id) {
-						// we already have that line created, that also means we already
-						// have sent the creation message for it to all peers! -> do nothing
-						return;
-					}
+				if (_lines_by_name.has(string_id)) {
+					return;
 				}
-				// calling grab_communication_line as a server does exactly what we want here
 				grab_communication_line(string_id);
 			}
 			else {
-				// we are not the server, so this message has to have come from the server.
-				for (auto& line : _communication_lines) {
-					if (line->_string_id == string_id) {
-						// we already have the line, so we probably asked the server to create
-						// it and have to set the int id.
-						line->_int_id = int_id;
-						if (line->_my_peer_info.get_communication_state() == CommunicationLine::NotConnected) {
-							// the line is not initialized on our side, so we can't set it to "open"
-							line->update_own_communication_state(CommunicationLine::ConnectedClosed);
-						} else {
-							line->update_own_communication_state(CommunicationLine::ConnectedOpen);
-						}
-						return;
+				if (HashMap<StringName, Ref<CommunicationLine>>::Iterator it = _lines_by_name.find(string_id)) {
+					Ref<CommunicationLine> &line = it->value;
+					_set_line_int_id(line, int_id);
+					if (line->_my_peer_info.get_communication_state() == CommunicationLine::NotConnected) {
+						line->update_own_communication_state(CommunicationLine::ConnectedClosed);
+					} else {
+						line->update_own_communication_state(CommunicationLine::ConnectedOpen);
 					}
+					return;
 				}
 				Vector<int> peer_ids = get_connected_peer_ids();
-				// we don't have this line, so we'll just create it.
 				Ref<CommunicationLine> new_communication_line;
 				new_communication_line.instantiate();
 				new_communication_line->_communication_line_system = this;
 				new_communication_line->_my_peer_info.set_multiplayer_id(get_local_multiplayer_id());
 				new_communication_line->_string_id = string_id;
-				new_communication_line->_int_id = int_id;
 				new_communication_line->create_unconnected_peers(peer_ids);
 				_communication_lines.append(new_communication_line);
-				// the state is "closed" because the line is not initialized on our side
+				_lines_by_name.insert(string_id, new_communication_line);
+				_set_line_int_id(new_communication_line, int_id);
 				new_communication_line->update_own_communication_state(CommunicationLine::ConnectedClosed);
 			}
 		}
 		break;
 		case CommunicationLinePacketTypes::CreateMultipleLines: {
-			uint8_t number_of_lines = _receive_buffer->get_u8();
-			for (uint8_t i = 0; i < number_of_lines; i++) {
+			uint16_t number_of_lines = _receive_buffer->get_u16();
+			Vector<int> peer_ids = get_connected_peer_ids();
+			for (uint16_t i = 0; i < number_of_lines; i++) {
 				StringName string_id = _receive_buffer->get_string();
 				uint16_t int_id = _receive_buffer->get_u16();
-				bool line_exists = false;
-				for (auto& line : _communication_lines) {
-					if (line->_string_id == string_id) {
-						// we already have the line, so we probably asked the server to create
-						// it and have to set the int id.
-						line->_int_id = int_id;
-						if (line->_my_peer_info.get_communication_state() == CommunicationLine::NotConnected) {
-							// the line is not initialized on our side, so we can't set it to "open"
-							line->update_own_communication_state(CommunicationLine::ConnectedClosed);
-						} else {
-							line->update_own_communication_state(CommunicationLine::ConnectedOpen);
-						}
-						line_exists = true;
-						break;
+				if (HashMap<StringName, Ref<CommunicationLine>>::Iterator it = _lines_by_name.find(string_id)) {
+					Ref<CommunicationLine> &line = it->value;
+					_set_line_int_id(line, int_id);
+					if (line->_my_peer_info.get_communication_state() == CommunicationLine::NotConnected) {
+						line->update_own_communication_state(CommunicationLine::ConnectedClosed);
+					} else {
+						line->update_own_communication_state(CommunicationLine::ConnectedOpen);
 					}
-				}
-				if (!line_exists) {
-					Vector<int> peer_ids = get_connected_peer_ids();
-					// we don't have this line, so we'll just create it.
+				} else {
 					Ref<CommunicationLine> new_communication_line;
 					new_communication_line.instantiate();
 					new_communication_line->_communication_line_system = this;
 					new_communication_line->_my_peer_info.set_multiplayer_id(get_local_multiplayer_id());
 					new_communication_line->_string_id = string_id;
-					new_communication_line->_int_id = int_id;
 					new_communication_line->create_unconnected_peers(peer_ids);
 					_communication_lines.append(new_communication_line);
-					// the state is "closed" because the line is not initialized on our side
+					_lines_by_name.insert(string_id, new_communication_line);
+					_set_line_int_id(new_communication_line, int_id);
 					new_communication_line->update_own_communication_state(CommunicationLine::ConnectedClosed);
 				}
 			}
@@ -361,13 +391,9 @@ void CommunicationLineSystem::on_packet_received(int from_multiplayer_id, const 
 			break;
 		}
 		default: {
-			// this is a packet for a specific communication line. so we forward it:
 			uint16_t line_id = _receive_buffer->get_u16();
-			for (auto& line : _communication_lines) {
-				if (line->_int_id == line_id) {
-					line->on_packet_received(packet_type, from_multiplayer_id, _receive_buffer);
-					break;
-				}
+			if (HashMap<uint16_t, Ref<CommunicationLine>>::Iterator it = _lines_by_id.find(line_id)) {
+				it->value->on_packet_received(packet_type, from_multiplayer_id, _receive_buffer);
 			}
 		}
 		break;
@@ -386,12 +412,22 @@ void CommunicationLineSystem::send_packet_to_server(const PackedByteArray &bytes
 	send_to_peer(_server_id, bytes, mode);
 }
 
+void CommunicationLineSystem::send_packet_to_peer_on_channel(const PackedByteArray &bytes, const int to_peer_id, const MultiplayerPeer::TransferMode mode, const int channel) const {
+	send_to_peer_on_channel(to_peer_id, bytes, mode, channel);
+}
+
+int CommunicationLineSystem::get_max_packet_size() const {
+	MutexLock lock(_peer_mutex);
+	if (_multiplayer_peer.is_null()) {
+		return 1164;
+	}
+	return _multiplayer_peer->get_max_packet_size();
+}
+
 Ref<CommunicationLine> CommunicationLineSystem::grab_communication_line(const StringName &string_id) {
 	GodotProfileFunction();
-	for (auto &line : _communication_lines) {
-		if (line->_string_id == string_id) {
-			return line;
-		}
+	if (HashMap<StringName, Ref<CommunicationLine>>::Iterator it = _lines_by_name.find(string_id)) {
+		return it->value;
 	}
 	// we don't have this line, so we'll just create it.
 	Ref<CommunicationLine> new_communication_line;
@@ -399,6 +435,7 @@ Ref<CommunicationLine> CommunicationLineSystem::grab_communication_line(const St
 	new_communication_line->_communication_line_system = this;
 	new_communication_line->_string_id = string_id;
 	_communication_lines.append(new_communication_line);
+	_lines_by_name.insert(string_id, new_communication_line);
 
 	//If we have no MultiplayerPeer we are currently offline and can directly return the communication line
 	if (_multiplayer_peer == nullptr) {
@@ -410,8 +447,7 @@ Ref<CommunicationLine> CommunicationLineSystem::grab_communication_line(const St
 	if (is_server()) {
 		Vector<int> peer_ids = get_connected_peer_ids();
 		new_communication_line->create_unconnected_peers(peer_ids);
-		// we are the server, so we can directly set the int id
-		new_communication_line->_int_id = _next_line_id++;
+		_set_line_int_id(new_communication_line, static_cast<uint16_t>(_next_line_id++));
 		// and send the creation info to everybody else
 		_send_buffer->clear();
 		_send_buffer->put_u8(static_cast<uint8_t>(CommunicationLinePacketTypes::CreateSingleLine));
@@ -452,19 +488,33 @@ void CommunicationLineSystem::initialize_server() {
 	set_server_id(get_local_multiplayer_id());
 
 	_next_line_id = 1;
+	_lines_by_id.clear();
 
-	for (auto cl : _communication_lines){
+	for (auto cl : _communication_lines) {
 		cl->update_own_communication_state(CommunicationLine::CommunicationState::ConnectedOpen);
-		cl->_int_id = _next_line_id;
-		_next_line_id++;
+		cl->_int_id = 0;
+		_set_line_int_id(cl, static_cast<uint16_t>(_next_line_id++));
 	}
 }
 
 void CommunicationLineSystem::remove_all_communication_lines() {
 	_communication_lines.clear();
+	_lines_by_id.clear();
+	_lines_by_name.clear();
 }
 
 void CommunicationLineSystem::remove_communication_line(const Ref<CommunicationLine> removed_cl) {
+	if (removed_cl.is_null()) {
+		return;
+	}
+	if (removed_cl->_int_id != 0) {
+		if (HashMap<uint16_t, Ref<CommunicationLine>>::Iterator it = _lines_by_id.find(removed_cl->_int_id); it && it->value == removed_cl) {
+			_lines_by_id.erase(removed_cl->_int_id);
+		}
+	}
+	if (HashMap<StringName, Ref<CommunicationLine>>::Iterator it = _lines_by_name.find(removed_cl->_string_id); it && it->value == removed_cl) {
+		_lines_by_name.erase(removed_cl->_string_id);
+	}
 	_communication_lines.erase(removed_cl);
 }
 
@@ -550,11 +600,11 @@ void CommunicationLineSystem::_dispatch_received_packet(const int from, const in
 
 	// Ping and control packets are latency-sensitive and independent of game
 	// state, so they are handled right here on the poll thread.
-	if (channel == COMMUNICATION_LINE_CHANNEL_PING) {
+	if (channel == CHANNEL_PING) {
 		handle_ping_packet(from, packet, len);
 		return;
 	}
-	if (channel == COMMUNICATION_LINE_CHANNEL_CONTROL && _handle_control_packet_threaded(from, packet, len)) {
+	if (channel == CHANNEL_CONTROL && _handle_control_packet_threaded(from, packet, len)) {
 		return;
 	}
 
@@ -666,7 +716,7 @@ void CommunicationLineSystem::_drain_network_events() {
 
 				// Ping packets never reach this queue (handled on the poll thread);
 				// control packets land here only when the thread deferred them.
-				if (event.channel == COMMUNICATION_LINE_CHANNEL_CONTROL) {
+				if (event.channel == CHANNEL_CONTROL) {
 					handle_control_packet(event.peer_id, event.data.ptr(), event.data.size());
 				} else {
 					on_packet_received(event.peer_id, event.data);
@@ -720,9 +770,21 @@ void CommunicationLineSystem::clear_multiplayer_peer() {
 	_pending_index = 0;
 
 	//We will still have communication lines and need to reset them
-	for (auto cl : _communication_lines){
+	_lines_by_id.clear();
+	for (auto cl : _communication_lines) {
+		cl->_int_id = 0;
 		cl->reset_communication_line();
 		cl->update_own_communication_state(CommunicationLine::CommunicationState::WaitingForConnection);
+	}
+
+	if (_chunk_sender.is_valid()) {
+		_chunk_sender->clear();
+	}
+	if (_chunk_receiver.is_valid()) {
+		_chunk_receiver->clear();
+	}
+	if (_replicator != nullptr) {
+		_replicator->on_session_reset();
 	}
 
 	{
@@ -770,21 +832,17 @@ void CommunicationLineSystem::process_packet(const int from, const uint8_t *pack
 }
 
 void CommunicationLineSystem::send_to_peer(const int to, const PackedByteArray &packet, const MultiplayerPeer::TransferMode mode) const {
+	const int channel = (mode == MultiplayerPeer::TRANSFER_MODE_RELIABLE) ? CHANNEL_RELIABLE_CONTROL : CHANNEL_UNRELIABLE_STATE;
+	send_to_peer_on_channel(to, packet, mode, channel);
+}
+
+void CommunicationLineSystem::send_to_peer_on_channel(const int to, const PackedByteArray &packet, const MultiplayerPeer::TransferMode mode, const int channel) const {
 	GodotProfileFunction();
 	ERR_FAIL_COND_MSG(packet.is_empty(), "Trying to send an empty packet.");
 
-	// The transfer channel/mode/target setters and put_packet form one stateful
-	// sequence on the peer; hold the lock for the whole send so the poll thread
-	// cannot interleave. Also covers ChunkSender::send_as_chunk below.
 	MutexLock lock(_peer_mutex);
 	ERR_FAIL_COND_MSG(_multiplayer_peer.is_null(), "Trying to send a raw packet while no multiplayer peer is active.");
 	ERR_FAIL_COND_MSG(_multiplayer_peer->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED, "Trying to send a raw packet via a multiplayer peer which is not connected.");
-
-	int channel = COMMUNICATION_LINE_CHANNEL_UNRELIABLE;
-
-	if (mode == MultiplayerPeer::TRANSFER_MODE_RELIABLE) {
-		channel = COMMUNICATION_LINE_CHANNEL_RELIABLE;
-	}
 
 	if (to > 0) {
 		{
@@ -792,7 +850,7 @@ void CommunicationLineSystem::send_to_peer(const int to, const PackedByteArray &
 			ERR_FAIL_COND(!_connected_peers.has(to));
 		}
 		if (packet.size() > _multiplayer_peer->get_max_packet_size()) {
-			if (mode == MultiplayerPeer::TRANSFER_MODE_RELIABLE){
+			if (mode == MultiplayerPeer::TRANSFER_MODE_RELIABLE) {
 				_chunk_sender->send_as_chunk(to, packet);
 			} else {
 				print_error(vformat("Sending chunks over %d bytes unreliable is not supported!", _multiplayer_peer->get_max_packet_size()));
@@ -802,8 +860,6 @@ void CommunicationLineSystem::send_to_peer(const int to, const PackedByteArray &
 
 		put_packet_on_peer(to, packet, mode, channel);
 	} else {
-		// Snapshot first: put_packet is a peer call and must not happen while
-		// holding _connected_peers_mutex.
 		Vector<int> targets;
 		{
 			MutexLock peers_lock(_connected_peers_mutex);
@@ -813,7 +869,7 @@ void CommunicationLineSystem::send_to_peer(const int to, const PackedByteArray &
 		}
 		for (const int pid : targets) {
 			if (packet.size() > _multiplayer_peer->get_max_packet_size()) {
-				if (mode == MultiplayerPeer::TRANSFER_MODE_RELIABLE){
+				if (mode == MultiplayerPeer::TRANSFER_MODE_RELIABLE) {
 					_chunk_sender->send_as_chunk(pid, packet);
 				} else {
 					print_error(vformat("Sending chunks over %d bytes unreliable is not supported!", _multiplayer_peer->get_max_packet_size()));
@@ -863,7 +919,22 @@ void CommunicationLineSystem::put_packet_on_peer(const int to, const PackedByteA
 }
 
 void CommunicationLineSystem::put_chunk_slice_on_peer(const int to, const PackedByteArray &slice) const {
-	put_packet_on_peer(to, slice, MultiplayerPeer::TRANSFER_MODE_RELIABLE, COMMUNICATION_LINE_CHANNEL_RELIABLE);
+	put_packet_on_peer(to, slice, MultiplayerPeer::TRANSFER_MODE_RELIABLE, CHANNEL_RELIABLE_BULK);
+}
+
+bool CommunicationLineSystem::put_paced_chunk_slice_on_peer(const int to, const PackedByteArray &slice) const {
+	MutexLock lock(_peer_mutex);
+	if (_multiplayer_peer.is_null() || _multiplayer_peer->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED) {
+		return false;
+	}
+	{
+		MutexLock peers_lock(_connected_peers_mutex);
+		if (!_connected_peers.has(to)) {
+			return false;
+		}
+	}
+	put_chunk_slice_on_peer(to, slice);
+	return true;
 }
 
 void CommunicationLineSystem::send_pings() {
@@ -896,7 +967,7 @@ void CommunicationLineSystem::send_pings() {
 	}
 
 	for (const int peer_id : ping_targets) {
-		send_internal_packet(peer_id, request, MultiplayerPeer::TRANSFER_MODE_UNRELIABLE, COMMUNICATION_LINE_CHANNEL_PING);
+		send_internal_packet(peer_id, request, MultiplayerPeer::TRANSFER_MODE_UNRELIABLE, CHANNEL_PING);
 	}
 }
 
@@ -922,7 +993,7 @@ void CommunicationLineSystem::handle_ping_packet(const int from, const uint8_t *
 			_thread_send_buffer->put_u8(static_cast<uint8_t>(PingPacketType::Response));
 			_thread_send_buffer->put_u32(requester_ticks);
 			_thread_send_buffer->put_u32(static_cast<uint32_t>(OS::get_singleton()->get_ticks_msec()));
-			send_internal_packet(from, _thread_send_buffer->get_data_array(), MultiplayerPeer::TRANSFER_MODE_UNRELIABLE, COMMUNICATION_LINE_CHANNEL_PING);
+			send_internal_packet(from, _thread_send_buffer->get_data_array(), MultiplayerPeer::TRANSFER_MODE_UNRELIABLE, CHANNEL_PING);
 		} break;
 		case PingPacketType::Response: {
 			MutexLock peers_lock(_connected_peers_mutex); // pure stats update, no peer calls below
@@ -1119,7 +1190,7 @@ bool CommunicationLineSystem::close_connection() {
 	// Snapshot first: sending is a peer call and must not happen while holding
 	// _connected_peers_mutex.
 	for (const int peer_id : get_connected_peer_ids()) {
-		send_internal_packet(peer_id, disconnect_packet, MultiplayerPeer::TRANSFER_MODE_RELIABLE, COMMUNICATION_LINE_CHANNEL_CONTROL);
+		send_internal_packet(peer_id, disconnect_packet, MultiplayerPeer::TRANSFER_MODE_RELIABLE, CHANNEL_CONTROL);
 	}
 
 	_closing = true;

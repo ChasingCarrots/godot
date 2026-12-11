@@ -15,10 +15,18 @@
 
 #include <atomic>
 
+class CompositeReplicationSystem;
+
 class CommunicationLineSystem : public Node {
 	GDCLASS(CommunicationLineSystem, Node)
 
 public:
+	static constexpr int CHANNEL_RELIABLE_CONTROL = 1;
+	static constexpr int CHANNEL_UNRELIABLE_STATE = 2;
+	static constexpr int CHANNEL_PING = 3;
+	static constexpr int CHANNEL_CONTROL = 4;
+	static constexpr int CHANNEL_RELIABLE_BULK = 5;
+
 	// Sub-types for packets sent on the dedicated ping/control channels.
 	enum class PingPacketType : uint8_t { Request, Response };
 	enum class ControlPacketType : uint8_t { Disconnect };
@@ -43,6 +51,7 @@ private:
 	friend CommunicationLine;
 	friend ChunkReceiver; //We need access to process packet in ChunkReceiver
 	friend ChunkSender; //Chunk slices go out through put_packet_on_peer so the net sim sees them
+	friend CompositeReplicationSystem;
 
 	// An event observed by the poll thread, handed to the main thread in order.
 	// One FIFO for connects, packets and disconnects so that a peer's packets are
@@ -57,6 +66,9 @@ private:
 
 	uint32_t _next_line_id = 1;
 	Vector<Ref<CommunicationLine>> _communication_lines;
+	HashMap<uint16_t, Ref<CommunicationLine>> _lines_by_id;
+	HashMap<StringName, Ref<CommunicationLine>> _lines_by_name;
+	CompositeReplicationSystem *_replicator = nullptr;
 	Ref<StreamPeerBuffer> _receive_buffer;
 	Ref<StreamPeerBuffer> _send_buffer;
 	// Poll-thread-owned counterparts: ping/control packets are handled on the
@@ -143,11 +155,14 @@ private:
 	void send_pings();
 	void check_peer_timeouts();
 	void send_to_peer(int to, const PackedByteArray &packet, MultiplayerPeer::TransferMode mode) const;
+	void send_to_peer_on_channel(int to, const PackedByteArray &packet, MultiplayerPeer::TransferMode mode, int channel) const;
 	void send_internal_packet(int to, const PackedByteArray &packet, MultiplayerPeer::TransferMode mode, int channel) const;
 	// The single point where a packet reaches the peer. Caller must hold
 	// _peer_mutex. Routes through the net sim, which may drop or delay it.
 	void put_packet_on_peer(int to, const PackedByteArray &packet, MultiplayerPeer::TransferMode mode, int channel) const;
 	void put_chunk_slice_on_peer(int to, const PackedByteArray &slice) const;
+	bool put_paced_chunk_slice_on_peer(int to, const PackedByteArray &slice) const;
+	void _set_line_int_id(const Ref<CommunicationLine> &p_line, uint16_t p_new_id);
 	// Poll thread, _peer_mutex held: puts packets whose simulated latency elapsed.
 	void _flush_net_sim();
 	Ref<MultiplayerPeer> get_multiplayer_peer() { return _multiplayer_peer; }
@@ -159,8 +174,12 @@ public:
 	~CommunicationLineSystem();
 
 	static CommunicationLineSystem *get_global_communication_line_system() { return _global_coms; }
-	static void set_global_communication_line_system(CommunicationLineSystem *system) { _global_coms = system; }
+	static void set_global_communication_line_system(CommunicationLineSystem *system);
+	CompositeReplicationSystem *get_replicator() const { return _replicator; }
 	int get_remote_sender_id() const { return _remote_sender_id; }
+	bool has_multiplayer_peer() const { return _multiplayer_peer.is_valid(); }
+	int get_max_packet_size() const;
+	void send_packet_to_peer_on_channel(const PackedByteArray &bytes, int to_peer_id, MultiplayerPeer::TransferMode mode, int channel) const;
 
 	Ref<CommunicationLine> grab_communication_line(const StringName &id);
 	void remove_communication_line(const Ref<CommunicationLine> removed_cl);

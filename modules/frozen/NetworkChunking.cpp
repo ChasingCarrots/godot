@@ -24,12 +24,14 @@ void ChunkSender::send_as_chunk(const int to, const PackedByteArray &packet) {
     const int num_slices = (packet.size() + SLICE_SIZE - 1) / SLICE_SIZE;
     ERR_FAIL_COND_MSG(num_slices > MAX_SLICES_PER_CHUNK, "Packet exceeds MAX_SLICES_PER_CHUNK");
 
-    print_line("Start chunking packet of size: ", packet.size());
-
     _chunkId++;
     const uint8_t *src = packet.ptr();
 
-    //Slice packet and send the slices
+    PendingPeerSlices *existing_queue = _queued_slices_by_peer.getptr(to);
+    const bool has_backlog = existing_queue != nullptr && existing_queue->head < existing_queue->slices.size();
+    const bool pace = has_backlog || num_slices > CHUNK_PACING_THRESHOLD_SLICES;
+    int immediate_limit = pace ? (has_backlog ? 0 : CHUNK_SLICES_PER_TICK) : num_slices;
+
     for (int i = 0; i < num_slices; i++) {
         _send_buffer->clear();
 
@@ -44,11 +46,50 @@ void ChunkSender::send_as_chunk(const int to, const PackedByteArray &packet) {
         _send_buffer->put_data(src + offset, bytes_to_copy);
 
         PackedByteArray slice = _send_buffer->get_data_array();
-
-        _communication_line_system->put_chunk_slice_on_peer(to, slice);
-
-        print_line("Send slice: ", i, " | with size: ", slice.size());
+        if (i < immediate_limit) {
+            _communication_line_system->put_chunk_slice_on_peer(to, slice);
+        } else {
+            PendingPeerSlices &queue = _queued_slices_by_peer[to];
+            queue.slices.push_back(std::move(slice));
+        }
     }
+}
+
+void ChunkSender::process() {
+    if (_queued_slices_by_peer.is_empty() || _communication_line_system == nullptr) {
+        return;
+    }
+    GodotProfileFunction();
+
+    LocalVector<int> completed_peers;
+    for (KeyValue<int, PendingPeerSlices> &E : _queued_slices_by_peer) {
+        const int peer_id = E.key;
+        PendingPeerSlices &queue = E.value;
+        int sent_this_tick = 0;
+        while (queue.head < queue.slices.size() && sent_this_tick < CHUNK_SLICES_PER_TICK) {
+            if (!_communication_line_system->put_paced_chunk_slice_on_peer(peer_id, queue.slices[queue.head])) {
+                completed_peers.push_back(peer_id);
+                break;
+            }
+            queue.head++;
+            sent_this_tick++;
+        }
+        if (queue.head >= queue.slices.size()) {
+            completed_peers.push_back(peer_id);
+        }
+    }
+
+    for (int peer_id : completed_peers) {
+        _queued_slices_by_peer.erase(peer_id);
+    }
+}
+
+void ChunkSender::forget_peer(int peer_id) {
+    _queued_slices_by_peer.erase(peer_id);
+}
+
+void ChunkSender::clear() {
+    _queued_slices_by_peer.clear();
 }
 
 //-------------------------------CHUNK RECEIVER------------------------------------
@@ -73,14 +114,10 @@ void ChunkReceiver::receive_chunk_data(const int from, Ref<StreamPeerBuffer> buf
     const int offset = current_slice_id * SLICE_SIZE;
     ERR_FAIL_COND_MSG(offset + slice_size > MAX_CHUNK_SIZE, "Chunk write exceeds MaxChunkSize");
 
-    //We create a key based on the peer the packet is from and the chunk id
     uint64_t key = ((uint64_t)from << 32) | packet_chunkId;
 
-    //Check if we already have a chunk with this id, if not create one
     auto it = _chunks.find(key);
     if (it == _chunks.end()) {
-        print_line("Start receiving a chunk");
-
         ChunkData chunk{};
         chunk.received.resize_initialized(num_slices);
         chunk.data.resize_initialized(num_slices * SLICE_SIZE);
@@ -97,10 +134,7 @@ void ChunkReceiver::receive_chunk_data(const int from, Ref<StreamPeerBuffer> buf
         ERR_FAIL_MSG("Chunk num_slices mismatch");
     }
 
-    print_line(vformat("Received slice %d of %d", current_slice_id + 1, num_slices));
-
     if (chunkData.received[current_slice_id]) {
-        //If we receive the same slice again the data should normally be the same but just to be safe we will not overwrite it. But we update the last slice time.
         chunkData.last_slice_time = OS::get_singleton()->get_ticks_msec();
         return;
     }
@@ -109,7 +143,6 @@ void ChunkReceiver::receive_chunk_data(const int from, Ref<StreamPeerBuffer> buf
     chunkData.received[current_slice_id] = true;
     chunkData.last_slice_time = OS::get_singleton()->get_ticks_msec();
 
-    //The last chunk slice could have a different size as the other slices, therefore we need to wait until we received it to define the total size.
     if (current_slice_id == num_slices - 1) {
         chunkData.total_size = offset + slice_size;
     }
@@ -125,7 +158,6 @@ void ChunkReceiver::receive_chunk_data(const int from, Ref<StreamPeerBuffer> buf
         ERR_FAIL_MSG("Completed chunk missing total_size");
     }
 
-    print_line("All slices received, continuing packet processing");
     _communication_line_system->process_packet(
         from, chunkData.data.ptr(), chunkData.total_size
     );
@@ -148,4 +180,19 @@ void ChunkReceiver::process() {
             ++it;
         }
     }
+}
+
+void ChunkReceiver::forget_peer(int peer_id) {
+    const uint64_t peer_prefix = static_cast<uint64_t>(static_cast<uint32_t>(peer_id)) << 32;
+    for (auto it = _chunks.begin(); it != _chunks.end(); ) {
+        if ((it->first & 0xFFFFFFFF00000000ULL) == peer_prefix) {
+            it = _chunks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void ChunkReceiver::clear() {
+    _chunks.clear();
 }

@@ -109,7 +109,7 @@ public:
 	}
 	Ref<SynchronizedArray> create_synchronized_array(StringName variable_name) {
 		ERR_FAIL_COND_V_MSG(!_composite_node.is_valid(), {}, "CompositeNodeModule::create_synchronized_array called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
-		return SynchronizedArray::create(_composite_node->GetCommunicationLine(), variable_name);
+		return _composite_node->CreateSynchronizedArray(variable_name);
 	}
 	void register_callback(StringName callback_name, Callable callable) {
 		ERR_FAIL_COND_MSG(!_composite_node.is_valid(), "CompositeNodeModule::register_callback called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
@@ -227,7 +227,7 @@ public:
 	}
 	Ref<SynchronizedArray> create_synchronized_array(StringName variable_name) {
 		ERR_FAIL_COND_V_MSG(!_composite_node.is_valid(), {}, "CompositeNodeModule3D::create_synchronized_array called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
-		return SynchronizedArray::create(_composite_node->GetCommunicationLine(), variable_name);
+		return _composite_node->CreateSynchronizedArray(variable_name);
 	}
 	void register_callback(StringName callback_name, Callable callable) {
 		ERR_FAIL_COND_MSG(!_composite_node.is_valid(), "CompositeNodeModule3D::register_callback called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
@@ -345,7 +345,7 @@ public:
 	}
 	Ref<SynchronizedArray> create_synchronized_array(StringName variable_name) {
 		ERR_FAIL_COND_V_MSG(!_composite_node.is_valid(), {}, "CompositeNodeModuleCharacterBody3D::create_synchronized_array called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
-		return SynchronizedArray::create(_composite_node->GetCommunicationLine(), variable_name);
+		return _composite_node->CreateSynchronizedArray(variable_name);
 	}
 	void register_callback(StringName callback_name, Callable callable) {
 		ERR_FAIL_COND_MSG(!_composite_node.is_valid(), "CompositeNodeModuleCharacterBody3D::register_callback called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
@@ -462,7 +462,7 @@ public:
 	}
 	Ref<SynchronizedArray> create_synchronized_array(StringName variable_name) {
 		ERR_FAIL_COND_V_MSG(!_composite_node.is_valid(), {}, "CompositeNodeModuleArea3D::create_synchronized_array called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
-		return SynchronizedArray::create(_composite_node->GetCommunicationLine(), variable_name);
+		return _composite_node->CreateSynchronizedArray(variable_name);
 	}
 	void register_callback(StringName callback_name, Callable callable) {
 		ERR_FAIL_COND_MSG(!_composite_node.is_valid(), "CompositeNodeModuleArea3D::register_callback called with no composite node set. Called too early? Use the _ready_composite_node virtual function.");
