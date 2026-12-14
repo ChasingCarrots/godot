@@ -759,7 +759,7 @@ static Vector3 _get_relevancy_world_position(CompositeNode *p_node) {
 	return p_node->get_global_position();
 }
 
-CompositeReplicationSystem::RelevancyTier CompositeReplicationSystem::_evaluate_relevancy(CompositeNode *p_node, int p_peer_id, bool &r_just_entered) {
+CompositeReplicationSystem::RelevancyTier CompositeReplicationSystem::_evaluate_relevancy(CompositeNode *p_node, int p_peer_id, bool &r_just_entered, bool p_update_paused_state) {
 	r_just_entered = false;
 	if (p_node->_relevancy_mode == CompositeNode::RELEVANCY_ALWAYS) {
 		return TIER_FULL;
@@ -772,7 +772,7 @@ CompositeReplicationSystem::RelevancyTier CompositeReplicationSystem::_evaluate_
 		return TIER_FULL;
 	}
 
-	PeerReplicationState *pstate = _peer_states.getptr(p_peer_id);
+	PeerReplicationState *pstate = p_update_paused_state ? _peer_states.getptr(p_peer_id) : nullptr;
 	const bool was_paused = (pstate != nullptr) && pstate->spatial_paused_nodes.has(p_node->_composite_ID);
 
 	CompositeNode *target = p_node;
@@ -1624,7 +1624,7 @@ void CompositeReplicationSystem::send_net_rpc(CompositeNode *p_node, uint8_t p_r
 			}
 			if (p_mode == MultiplayerPeer::TRANSFER_MODE_UNRELIABLE && p_node->_relevancy_mode == CompositeNode::RELEVANCY_SPATIAL) {
 				bool dummy_entered = false;
-				const RelevancyTier tier = _evaluate_relevancy(p_node, pid, dummy_entered);
+				const RelevancyTier tier = _evaluate_relevancy(p_node, pid, dummy_entered, false);
 				if (tier == TIER_PAUSED) {
 					continue;
 				}

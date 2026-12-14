@@ -164,7 +164,7 @@ private:
 		TIER_LOW = 1,
 		TIER_PAUSED = 2,
 	};
-	RelevancyTier _evaluate_relevancy(CompositeNode *p_node, int p_peer_id, bool &r_just_entered);
+	RelevancyTier _evaluate_relevancy(CompositeNode *p_node, int p_peer_id, bool &r_just_entered, bool p_update_paused_state = true);
 
 	void _on_client_node_ready(CompositeNode *p_node, int p_peer_id);
 	void _bind_client_node(CompositeNode *p_node, uint32_t p_net_id, int32_t p_authority_id);
