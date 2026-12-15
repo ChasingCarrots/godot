@@ -1567,6 +1567,10 @@ float D_GGX(float cos_theta_m, float alpha) {
 	return k * k * (1.0 / M_PI);
 }
 
+float D_GGX_size_normalization(highp float alpha2, highp float A) {
+	return alpha2 / max(alpha2 + A * (2.0 - A), 1e-12);
+}
+
 // From Earl Hammon, Jr. "PBR Diffuse Lighting for GGX+Smith Microsurfaces" https://www.gdcvault.com/play/1024478/PBR-Diffuse-Lighting-for-GGX
 float V_GGX(float NdotL, float NdotV, float alpha) {
 	return 0.5 / mix(2.0 * NdotL * NdotV, NdotL + NdotV, alpha);
@@ -1661,7 +1665,8 @@ void light_compute(vec3 N, vec3 L, vec3 V, float A, vec3 light_color, bool is_di
 	float ccNdotH = clamp(A + dot(vertex_normal, H), 0.0, 1.0);
 	float cLdotH5 = SchlickFresnel(cLdotH);
 
-	float Dr = D_GGX(ccNdotH, mix(0.001, 0.1, clearcoat_roughness));
+	float cc_alpha = mix(0.001, 0.1, clearcoat_roughness);
+	float Dr = D_GGX(ccNdotH, cc_alpha) * D_GGX_size_normalization(cc_alpha * cc_alpha, A);
 	float Gr = V_Kelemen(cLdotH);
 	float Fr = mix(0.04, 1.0, cLdotH5) * clearcoat;
 	cc_attenuation = 1.0 - Fr;
@@ -1732,7 +1737,7 @@ void light_compute(vec3 N, vec3 L, vec3 V, float A, vec3 light_color, bool is_di
 		float D = D_GGX_anisotropic(cNdotH, ax, ay, XdotH, YdotH);
 		float G = V_GGX_anisotropic(ax, ay, dot(T, V), dot(T, L), dot(B, V), dot(B, L), cNdotV, cNdotL);
 #else
-		float D = D_GGX(cNdotH, alpha_ggx);
+		float D = D_GGX(cNdotH, alpha_ggx) * D_GGX_size_normalization(alpha_ggx * alpha_ggx, A);
 		float G = V_GGX(cNdotL, cNdotV, alpha_ggx);
 #endif // LIGHT_ANISOTROPY_USED
 	   // F

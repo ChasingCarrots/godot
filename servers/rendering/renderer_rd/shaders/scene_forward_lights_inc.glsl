@@ -15,15 +15,20 @@
 #define SPEC_CONSTANT_LOOP_ANNOTATION
 #endif
 
-half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
+float D_GGX_size_normalization(float alpha2, half A) {
+	return alpha2 / max(alpha2 + float(A) * (2.0 - float(A)), 1e-12);
+}
+
+half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h, half A) {
 	half a = NoH * roughness;
 #ifdef EXPLICIT_FP16
 	hvec3 NxH = cross(n, h);
-	half k = roughness / (dot(NxH, NxH) + a * a);
+	half sin2_shifted = max(dot(NxH, NxH) - A * (half(2.0) * dot(n, h) + A), half(0.0));
+	float k = float(roughness) / (float(sin2_shifted) + float(a) * float(a));
 #else
 	float k = roughness / (1.0 - NoH * NoH + a * a);
 #endif
-	half d = k * k * half(1.0 / M_PI);
+	float d = float(k) * float(k) * (1.0 / M_PI) * D_GGX_size_normalization(float(roughness) * float(roughness), A);
 	return saturateHalf(d);
 }
 
@@ -209,7 +214,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 		half ccNdotH = clamp(A + dot(vertex_normal, H), half(0.0), half(1.0));
 		half cLdotH5 = SchlickFresnel(cLdotH);
 
-		half Dr = D_GGX(ccNdotH, half(mix(half(0.001), half(0.1), clearcoat_roughness)), vertex_normal, H);
+		half Dr = D_GGX(ccNdotH, half(mix(half(0.001), half(0.1), clearcoat_roughness)), vertex_normal, H, A);
 		half Gr = V_Kelemen(cLdotH);
 		half Fr = mix(half(0.04), half(1.0), cLdotH5) * clearcoat;
 		cc_attenuation = half(1.0) - Fr;
@@ -277,7 +282,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			half D = D_GGX_anisotropic(cNdotH, ax, ay, XdotH, YdotH);
 			half G = V_GGX_anisotropic(ax, ay, dot(T, V), dot(T, L), dot(B, V), dot(B, L), cNdotV, cNdotL);
 #else // LIGHT_ANISOTROPY_USED
-			half D = D_GGX(cNdotH, alpha_ggx, N, H);
+			half D = D_GGX(cNdotH, alpha_ggx, N, H, A);
 			half G = V_GGX(cNdotL, cNdotV, alpha_ggx);
 #endif // LIGHT_ANISOTROPY_USED
 	   // F
